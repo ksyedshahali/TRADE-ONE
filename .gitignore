@@ -1,0 +1,16 @@
+# Environment secrets (Zerodha Kite Keys)
+.env
+.env.*
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local Databases
+*.db
+*.sqlite3
+
+# Large CSV or Cache Data
+data/
+data_cache/
