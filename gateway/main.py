@@ -1,0 +1,235 @@
+import datetime
+import time
+from collections import defaultdict, deque
+from typing import Optional
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from shared.config import get_settings
+from shared.observability import attach_observability, setup_logging
+from shared.security import TokenUser, get_current_user
+
+logger = setup_logging("api-gateway")
+settings = get_settings()
+
+app = FastAPI(title="Trade One - API Gateway", version="2.0.0")
+attach_observability(app, "api-gateway")
+
+# Sliding-window rate limiter for auth endpoints (per client IP)
+_rate_buckets: dict[str, deque] = defaultdict(deque)
+
+
+@app.middleware("http")
+async def auth_rate_limit_middleware(request: Request, call_next):
+    if request.url.path in ("/api/auth/token", "/api/auth/register"):
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.time()
+        window = 60.0
+        bucket = _rate_buckets[client_ip]
+        while bucket and now - bucket[0] > window:
+            bucket.popleft()
+        if len(bucket) >= settings.AUTH_RATE_LIMIT_PER_MINUTE:
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"detail": "Too many authentication requests. Please wait a minute."},
+            )
+        bucket.append(now)
+    return await call_next(request)
+
+
+async def _proxy(request: Request, target_base_url: str, target_path: str) -> Response:
+    url = f"{target_base_url}{target_path}"
+    forward_headers = {}
+    for hdr in ("authorization", "content-type", "x-seed-secret", "accept"):
+        if hdr in request.headers:
+            forward_headers[hdr] = request.headers[hdr]
+
+    body = await request.body()
+    try:
+        async with httpx.AsyncClient(follow_redirects=False, timeout=60.0) as client:
+            upstream = await client.request(
+                method=request.method,
+                url=url,
+                params=request.query_params,
+                headers=forward_headers,
+                content=body,
+            )
+    except httpx.RequestError as exc:
+        logger.error(f"Upstream error calling {url}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Downstream service unavailable: {target_base_url}",
+        )
+
+    excluded = {"content-encoding", "transfer-encoding", "connection"}
+    resp_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in excluded}
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
+
+
+# --- Orchestrated Workflow: Safe Scan & Auto-Execute (Fixes Ghost-Trade Bug) ---
+class ScanAndExecuteRequest(BaseModel):
+    tickers: list[str] = Field(..., min_length=1)
+    window: int = Field(default=9, ge=2, le=200)
+    auto_execute: bool = True
+    quantity: int = Field(default=1, gt=0)
+    variety: str = "AMO"
+
+
+@app.post("/api/orchestrator/scan-and-execute")
+async def scan_and_execute(
+    req: ScanAndExecuteRequest,
+    request: Request,
+    current_user: TokenUser = Depends(get_current_user),
+):
+    """
+    1. Calls Engine Service (:8003) to scan tickers.
+    2. Checks real Kite Broker connection status (:8004) BEFORE placing orders.
+    3. Places order via Broker Service (:8004).
+    4. ONLY logs trade into Ledger Service (:8005) if Broker confirms an order_id.
+    """
+    auth_header = {"Authorization": request.headers.get("authorization", "")}
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        # Step 1: Scan via Engine Service
+        scan_resp = await client.post(
+            f"{settings.ENGINE_SERVICE_URL}/engine/scan",
+            json={"tickers": req.tickers, "window": req.window},
+        )
+        if scan_resp.status_code != 200:
+            raise HTTPException(status_code=502, detail="Engine Service scan failed")
+        scan_data = scan_resp.json()
+        candidates = scan_data.get("buy_candidates", [])
+
+        # Step 2: Check real Broker status
+        status_resp = await client.get(f"{settings.BROKER_SERVICE_URL}/broker/status", headers=auth_header)
+        kite_connected = status_resp.status_code == 200 and status_resp.json().get("connected", False)
+
+        executions = []
+        for cand in candidates:
+            ticker = cand["ticker"]
+            close_price = float(cand["close"])
+            if not req.auto_execute:
+                executions.append({"ticker": ticker, "executed": False, "reason": "Dry-run scan only"})
+                continue
+
+            if not kite_connected:
+                executions.append(
+                    {
+                        "ticker": ticker,
+                        "executed": False,
+                        "reason": "Broker not connected. Order skipped and NOT logged.",
+                    }
+                )
+                continue
+
+            # Step 3: Place order via Broker Service
+            order_payload = {
+                "ticker": ticker,
+                "transaction_type": "BUY",
+                "quantity": req.quantity,
+                "order_type": "LIMIT",
+                "variety": req.variety,
+                "price": close_price,
+            }
+            order_resp = await client.post(
+                f"{settings.BROKER_SERVICE_URL}/broker/order",
+                json=order_payload,
+                headers=auth_header,
+            )
+            if order_resp.status_code != 200:
+                err_detail = order_resp.json().get("detail", "Broker rejected order")
+                executions.append({"ticker": ticker, "executed": False, "reason": err_detail})
+                continue
+
+            order_id = order_resp.json().get("order_id")
+
+            # Step 4: ONLY log trade after confirmed broker execution
+            trade_payload = {
+                "broker_order_id": str(order_id),
+                "ticker": ticker,
+                "entry_date": datetime.date.today().isoformat(),
+                "entry_price": close_price,
+                "exit_date": None,
+                "exit_price": None,
+                "pnl": None,
+                "bars_held": 0,
+                "order_status": f"Submitted ({req.variety})",
+                "status": "Strategy Triggered",
+            }
+            await client.post(
+                f"{settings.LEDGER_SERVICE_URL}/trades",
+                json=trade_payload,
+                headers=auth_header,
+            )
+            executions.append({"ticker": ticker, "executed": True, "order_id": order_id, "price": close_price})
+
+    return {
+        "kite_connected": kite_connected,
+        "scanned": scan_data.get("scanned", []),
+        "buy_candidates": candidates,
+        "executions": executions,
+    }
+
+
+# --- Proxy Routes ---
+@app.api_route("/api/auth/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def proxy_auth(path: str, request: Request):
+    return await _proxy(request, settings.AUTH_SERVICE_URL, f"/{path}")
+
+
+@app.api_route("/api/users", methods=["GET", "POST"])
+async def proxy_users_root(request: Request, current_user: TokenUser = Depends(get_current_user)):
+    return await _proxy(request, settings.AUTH_SERVICE_URL, "/users")
+
+
+@app.api_route("/api/users/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def proxy_users(path: str, request: Request, current_user: TokenUser = Depends(get_current_user)):
+    return await _proxy(request, settings.AUTH_SERVICE_URL, f"/users/{path}")
+
+
+@app.api_route("/api/market/{path:path}", methods=["GET"])
+async def proxy_market(path: str, request: Request, current_user: TokenUser = Depends(get_current_user)):
+    return await _proxy(request, settings.MARKET_DATA_SERVICE_URL, f"/market/{path}")
+
+
+@app.api_route("/api/engine/{path:path}", methods=["POST"])
+async def proxy_engine(path: str, request: Request, current_user: TokenUser = Depends(get_current_user)):
+    return await _proxy(request, settings.ENGINE_SERVICE_URL, f"/engine/{path}")
+
+
+@app.get("/api/broker/login-url")
+async def proxy_broker_login_url(request: Request):
+    return await _proxy(request, settings.BROKER_SERVICE_URL, "/broker/login-url")
+
+
+@app.get("/kite/callback")
+async def proxy_kite_callback(request: Request):
+    return await _proxy(request, settings.BROKER_SERVICE_URL, "/kite/callback")
+
+
+@app.api_route("/api/broker/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def proxy_broker(path: str, request: Request, current_user: TokenUser = Depends(get_current_user)):
+    return await _proxy(request, settings.BROKER_SERVICE_URL, f"/broker/{path}")
+
+
+@app.api_route("/api/strategies", methods=["GET", "POST"])
+async def proxy_strategies_root(request: Request, current_user: TokenUser = Depends(get_current_user)):
+    return await _proxy(request, settings.LEDGER_SERVICE_URL, "/strategies")
+
+
+@app.api_route("/api/strategies/{path:path}", methods=["GET", "DELETE"])
+async def proxy_strategies(path: str, request: Request, current_user: TokenUser = Depends(get_current_user)):
+    return await _proxy(request, settings.LEDGER_SERVICE_URL, f"/strategies/{path}")
+
+
+@app.api_route("/api/trades", methods=["GET", "POST"])
+async def proxy_trades_root(request: Request, current_user: TokenUser = Depends(get_current_user)):
+    return await _proxy(request, settings.LEDGER_SERVICE_URL, "/trades")
+
+
+@app.api_route("/api/ai/{path:path}", methods=["GET", "POST"])
+async def proxy_ai_assistant(path: str, request: Request, current_user: TokenUser = Depends(get_current_user)):
+    return await _proxy(request, settings.AI_ASSISTANT_URL, f"/{path}")
+

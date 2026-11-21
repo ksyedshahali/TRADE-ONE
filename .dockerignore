@@ -1,0 +1,29 @@
+# Secrets & Local Environment
+.env
+.env.*
+!.env.example
+
+# Git & IDE
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+
+# Python Environments & Cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local Databases & Logs
+*.db
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
+data/
+data_cache/

@@ -1,16 +1,35 @@
-# Environment secrets (Zerodha Kite Keys)
+# Environment & Secrets
 .env
 .env.*
+!.env.example
 
-# Python bytecode
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
+.venv/
+venv/
+.pytest_cache/
 
-# Local Databases
+# Local Databases & Market Cache
 *.db
 *.sqlite3
-
-# Large CSV or Cache Data
 data/
 data_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+
+__pycache__/
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
+
+__pycache__/
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
