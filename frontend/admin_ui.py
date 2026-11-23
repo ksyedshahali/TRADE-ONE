@@ -1,14 +1,14 @@
 import pandas as pd
 import streamlit as st
 import api_client
+from session_cookie import logout_user
 
 
 def render_admin_dashboard():
     token = st.session_state.token
 
     if st.button("Logout"):
-        st.session_state.clear()
-        st.rerun()
+        logout_user()
 
     st.subheader("Admin Console: Registered Users")
     res = api_client.get("/api/users", token=token)

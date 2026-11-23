@@ -4,6 +4,8 @@ import api_client
 from ui_components import render_dashboard, render_sidebar
 from ticker_catalog import get_ticker_catalog
 from ai_analyst_ui import render_ai_analyst
+from bg_runner import get_bg_executor
+from session_cookie import logout_user
 
 
 def _render_broker_funds_banner(token: str):
@@ -230,6 +232,43 @@ def _save_strategy_dialog(token: str, buy_rule: str, sell_rule: str):
         st.rerun()
 
 
+def _worker_engine_backtest(token: str, request_body: dict) -> dict:
+    try:
+        res = api_client.post("/api/engine/backtest", token=token, json=request_body, timeout=120)
+        if res.status_code != 200:
+            try:
+                detail = res.json().get("detail", "Unknown error")
+            except Exception:
+                detail = res.text
+            return {"ok": False, "status": res.status_code, "error": detail}
+        return {"ok": True, "payload": res.json()}
+    except Exception as exc:
+        return {"ok": False, "status": 500, "error": str(exc)}
+
+
+@st.fragment(run_every=1.0)
+def _poll_engine_job():
+    job = st.session_state.get("engine_bg_job")
+    if job is None:
+        return
+    fut = job["future"]
+    if fut.done():
+        st.session_state.pop("engine_bg_job", None)
+        res = fut.result()
+        if res["ok"]:
+            st.session_state["last_engine_payload"] = res["payload"]
+            st.session_state["last_view_mode"] = job["view_mode"]
+            st.session_state["last_tf_label"] = job["tf_label"]
+            st.session_state.pop("engine_bg_error", None)
+        elif res.get("status") == 401:
+            logout_user()
+        else:
+            st.session_state["engine_bg_error"] = f"Engine error: {res['error']}"
+        st.rerun()
+    else:
+        st.info(f"⏳ {job['label']} (you can use the AI Analyst in parallel)")
+
+
 def render_user_dashboard():
     token = st.session_state.token
     if "current_view" not in st.session_state:
@@ -263,8 +302,7 @@ def render_user_dashboard():
     col1, col2, _ = st.columns([1, 1, 6])
     with col1:
         if st.button("Logout"):
-            st.session_state.clear()
-            st.rerun()
+            logout_user()
     with col2:
         if st.button("Save Strategy", type="primary"):
             _save_strategy_dialog(token, cfg["buy_rule"], cfg["sell_rule"])
@@ -272,42 +310,39 @@ def render_user_dashboard():
     if cfg["get_data"] or cfg["execute"]:
         if not cfg["tickers"]:
             st.warning("Please enter at least one ticker.")
-            return
+        else:
+            is_data_only = cfg["get_data"] and not cfg["execute"]
+            request_body = {
+                "tickers": cfg["tickers"],
+                "start_date": cfg["start_date"].isoformat() if cfg["start_date"] else None,
+                "end_date": cfg["end_date"].isoformat() if cfg["end_date"] else None,
+                "strategy_name": "Custom",
+                "include_ohlcv": is_data_only,
+                "data_only": is_data_only,
+                "market": cfg["market"],
+                "interval": cfg["interval"],
+                "from_listing": cfg["from_listing"],
+                "buy_rule": cfg["buy_rule"],
+                "sell_rule": cfg["sell_rule"],
+                "allocation_strategy": cfg["allocation_strategy"],
+                "total_capital": cfg["total_capital"],
+                "fixed_limit": cfg["fixed_limit"],
+            }
+            action_label = "Fetching historical data" if is_data_only else "Running portfolio backtest"
+            fut = get_bg_executor().submit(_worker_engine_backtest, token, request_body)
+            st.session_state["engine_bg_job"] = {
+                "future": fut,
+                "label": f"{action_label} for {len(cfg['tickers'])} ticker(s)",
+                "view_mode": "data" if is_data_only else "backtest",
+                "tf_label": cfg["tf_label"],
+            }
+            st.session_state.pop("engine_bg_error", None)
 
-        is_data_only = cfg["get_data"] and not cfg["execute"]
-        request_body = {
-            "tickers": cfg["tickers"],
-            "start_date": cfg["start_date"].isoformat() if cfg["start_date"] else None,
-            "end_date": cfg["end_date"].isoformat() if cfg["end_date"] else None,
-            "strategy_name": "Custom",
-            "include_ohlcv": is_data_only,
-            "data_only": is_data_only,
-            "market": cfg["market"],
-            "interval": cfg["interval"],
-            "from_listing": cfg["from_listing"],
-            "buy_rule": cfg["buy_rule"],
-            "sell_rule": cfg["sell_rule"],
-            "allocation_strategy": cfg["allocation_strategy"],
-            "total_capital": cfg["total_capital"],
-            "fixed_limit": cfg["fixed_limit"],
-        }
+    if st.session_state.get("engine_bg_job"):
+        _poll_engine_job()
 
-        action_label = "Fetching historical data" if is_data_only else "Running portfolio backtest"
-        with st.spinner(f"{action_label} for {len(cfg['tickers'])} ticker(s)..."):
-            res = api_client.post("/api/engine/backtest", token=token, json=request_body)
-
-        if res.status_code != 200:
-            try:
-                detail = res.json().get("detail", "Unknown error")
-            except Exception:
-                detail = res.text
-            st.error(f"Engine error: {detail}")
-            return
-
-        payload = res.json()
-        st.session_state["last_engine_payload"] = payload
-        st.session_state["last_view_mode"] = "data" if is_data_only else "backtest"
-        st.session_state["last_tf_label"] = cfg["tf_label"]
+    if st.session_state.get("engine_bg_error"):
+        st.error(st.session_state["engine_bg_error"])
 
     if "last_engine_payload" in st.session_state:
         payload = st.session_state["last_engine_payload"]

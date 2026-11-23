@@ -37,6 +37,7 @@ def render_auth_ui():
                         st.session_state.token = data["access_token"]
                         st.session_state.role = data["role"]
                         st.session_state.username = user
+                        st.session_state["_pending_cookie_set"] = data["access_token"]
                         st.rerun()
                     else:
                         st.error(res.json().get("detail", "Invalid credentials."))

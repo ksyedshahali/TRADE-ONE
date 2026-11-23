@@ -3,6 +3,7 @@ import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
 import api_client
+from bg_runner import get_bg_executor
 
 
 def _open_dock():
@@ -398,29 +399,83 @@ def _plot_rev_pat(records: list, title: str, currency: str):
     st.plotly_chart(fig, width="stretch")
 
 
+def _worker_analyze(token: str, ticker: str, force_refresh: bool) -> dict:
+    try:
+        resp = api_client.post(
+            "/api/ai/analyze",
+            token=token,
+            json={"ticker": ticker, "force_refresh": force_refresh},
+            timeout=65,
+        )
+        if resp.status_code != 200:
+            return {"ok": False, "error": f"Failed ({resp.status_code}): {resp.text}"}
+        return {"ok": True, "data": resp.json()}
+    except Exception as exc:
+        return {"ok": False, "error": f"AI service error: {exc}"}
+
+
+def _worker_chat(token: str, ticker: str, question: str, history: list[dict]) -> dict:
+    try:
+        resp = api_client.post(
+            "/api/ai/chat",
+            token=token,
+            json={"ticker": ticker, "question": question, "history": history},
+            timeout=65,
+        )
+        if resp.status_code != 200:
+            return {"ok": False, "error": f"Chat failed ({resp.status_code}): {resp.text}"}
+        payload = resp.json()
+        reply = payload.get("answer") or payload.get("reply") or payload.get("response") or str(payload)
+        return {"ok": True, "reply": reply}
+    except Exception as exc:
+        return {"ok": False, "error": f"AI chat error: {exc}"}
+
+
 def _run_analysis(token: str, ticker: str, force_refresh: bool = False):
-    clean = ticker.strip()
+    clean = ticker.strip().upper()
     if not clean:
         return
-    st.session_state.pop("ai_error", None)
-    with st.spinner(f"Analyzing {clean.upper()}..."):
-        try:
-            resp = api_client.post(
-                "/api/ai/analyze",
-                token=token,
-                json={"ticker": clean, "force_refresh": force_refresh},
-                timeout=65,
-            )
-            if resp.status_code != 200:
-                st.session_state["ai_error"] = f"Failed ({resp.status_code}): {resp.text}"
-            else:
-                result = resp.json()
+    st.session_state["ai_error"] = None
+    fut = get_bg_executor().submit(_worker_analyze, token, clean, force_refresh)
+    st.session_state["ai_analyze_job"] = {"future": fut, "ticker": clean}
+    st.rerun(scope="fragment")
+
+
+@st.fragment(run_every=1.0)
+def _poll_ai_jobs():
+    """Polls active background AI futures every 1s without blocking the main dashboard."""
+    analyze_job = st.session_state.get("ai_analyze_job")
+    if analyze_job is not None:
+        fut = analyze_job["future"]
+        if fut.done():
+            st.session_state.pop("ai_analyze_job", None)
+            res = fut.result()
+            if res["ok"]:
+                result = res["data"]
                 st.session_state["ai_analysis"] = result
                 st.session_state["ai_active_ticker"] = result["symbol"]
                 st.session_state["ai_chat_history"] = []
-        except Exception as exc:
-            st.session_state["ai_error"] = f"AI service error: {exc}"
-    st.rerun(scope="fragment")
+                st.session_state["ai_error"] = None
+            else:
+                st.session_state["ai_error"] = res["error"]
+            st.rerun()
+        else:
+            st.info(f"⏳ Analyzing **{analyze_job['ticker']}** in the background — you can keep using the dashboard.")
+
+    chat_job = st.session_state.get("ai_chat_job")
+    if chat_job is not None:
+        fut = chat_job["future"]
+        if fut.done():
+            st.session_state.pop("ai_chat_job", None)
+            res = fut.result()
+            history = st.session_state.setdefault("ai_chat_history", [])
+            if res["ok"]:
+                history.append({"role": "assistant", "content": res["reply"]})
+            else:
+                history.append({"role": "assistant", "content": f"⚠️ {res['error']}"})
+            st.rerun()
+        else:
+            st.info("⏳ AI Analyst is thinking — you can keep using the dashboard.")
 
 
 @st.fragment
@@ -480,6 +535,8 @@ def _ai_analyst_dock_fragment():
 
         # 2. Flexible Middle Scrollable Body
         with st.container(key="ai_dock_body"):
+            if st.session_state.get("ai_analyze_job") or st.session_state.get("ai_chat_job"):
+                _poll_ai_jobs()
             if st.session_state.get("ai_error"):
                 st.error(st.session_state["ai_error"])
 
@@ -573,27 +630,16 @@ def _ai_analyst_dock_fragment():
 
                 if submitted and user_q.strip():
                     history = st.session_state.setdefault("ai_chat_history", [])
+                    prior_history = list(history)
                     history.append({"role": "user", "content": user_q.strip()})
-                    with st.spinner("Thinking..."):
-                        try:
-                            resp = api_client.post(
-                                "/api/ai/chat",
-                                token=token,
-                                json={
-                                    "ticker": data["symbol"],
-                                    "question": user_q.strip(),
-                                    "history": history[:-1],
-                                },
-                                timeout=65,
-                            )
-                            ans = (
-                                resp.json().get("answer", "")
-                                if resp.status_code == 200
-                                else f"Error ({resp.status_code}): {resp.text}"
-                            )
-                        except Exception as exc:
-                            ans = f"AI service error: {exc}"
-                    history.append({"role": "assistant", "content": ans})
+                    fut = get_bg_executor().submit(
+                        _worker_chat,
+                        token,
+                        data["symbol"],
+                        user_q.strip(),
+                        prior_history,
+                    )
+                    st.session_state["ai_chat_job"] = {"future": fut}
                     st.rerun(scope="fragment")
 
     _inject_resize_js(True)

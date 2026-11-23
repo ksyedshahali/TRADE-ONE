@@ -70,13 +70,6 @@ LOGIC_LIST = [
     "Lock Ticker on 50% Profit",
 ]
 
-DEFAULT_BUY_RULE = (
-    "Close Is Greater Than (>) Listing Month High AND Arm Limit Order (5% Zone) Tomorrow"
-)
-DEFAULT_SELL_RULE = (
-    "Close Is Less Than (<) Listing Month High OR Lock Ticker on 50% Profit "
-    "OR SMA(9) Crosses Below SMA(50) AND Profit % Is Greater Than (>) 50"
-)
 
 
 def _append_buy(dropdown_key: str):
@@ -280,9 +273,9 @@ def _attach_rule_autocomplete():
 
 def render_sidebar():
     if "buy_rule" not in st.session_state:
-        st.session_state.buy_rule = DEFAULT_BUY_RULE
+        st.session_state.buy_rule = ""
     if "sell_rule" not in st.session_state:
-        st.session_state.sell_rule = DEFAULT_SELL_RULE
+        st.session_state.sell_rule = ""
 
     # --- 1. ASSET & TIMEFRAME ---
     st.sidebar.header("1. Asset & Timeframe")
@@ -371,7 +364,13 @@ def render_sidebar():
         st.selectbox("Add Metric", METRICS_LIST, key="b_metric", on_change=_append_buy, args=("b_metric",))
     with b_col2:
         st.selectbox("Add Logic", LOGIC_LIST, key="b_logic", on_change=_append_buy, args=("b_logic",))
-    buy_rule = st.sidebar.text_area("Buy Rule Text", key="buy_rule", height=100, label_visibility="collapsed")
+    buy_rule = st.sidebar.text_area(
+        "Buy Rule Text",
+        key="buy_rule",
+        height=100,
+        placeholder="Type or select from dropdowns above (e.g. Close Is Greater Than (>) SMA(20))",
+        label_visibility="collapsed",
+    )
 
     st.sidebar.markdown("### 🔴 SELL / Exit Strategy")
     s_col1, s_col2 = st.sidebar.columns(2)
@@ -379,7 +378,13 @@ def render_sidebar():
         st.selectbox("Add Metric", METRICS_LIST, key="s_metric", on_change=_append_sell, args=("s_metric",))
     with s_col2:
         st.selectbox("Add Logic", LOGIC_LIST, key="s_logic", on_change=_append_sell, args=("s_logic",))
-    sell_rule = st.sidebar.text_area("Sell Rule Text", key="sell_rule", height=120, label_visibility="collapsed")
+    sell_rule = st.sidebar.text_area(
+        "Sell Rule Text",
+        key="sell_rule",
+        height=120,
+        placeholder="Type or select from dropdowns above (e.g. Close Is Less Than (<) SMA(20))",
+        label_visibility="collapsed",
+    )
     _attach_rule_autocomplete()
 
     execute = st.sidebar.button("🚀 Execute Backtest", width="stretch", disabled=invalid_date_range)
