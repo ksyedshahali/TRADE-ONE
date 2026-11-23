@@ -1,9 +1,10 @@
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, status
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
-from shared.database import check_db_connection, get_db, init_db
+from shared.database import check_db_connection, engine, get_db, init_db
 from shared.models import TradeLog, UserStrategy
 from shared.observability import attach_observability, setup_logging
 from shared.security import TokenUser, get_current_user
@@ -12,9 +13,28 @@ from services.ledger_service.schemas import StrategyCreate, TradeLogCreate
 logger = setup_logging("ledger-service")
 
 
+def _ensure_strategy_columns():
+    """Safely adds BuyRule and SellRule columns to existing local DBs without data loss."""
+    try:
+        inspector = inspect(engine)
+        if "UserStrategies" not in inspector.get_table_names():
+            return
+        existing_cols = {c["name"] for c in inspector.get_columns("UserStrategies")}
+        with engine.begin() as conn:
+            if "BuyRule" not in existing_cols:
+                conn.execute(text("ALTER TABLE UserStrategies ADD COLUMN BuyRule TEXT"))
+                logger.info("Added BuyRule column to UserStrategies")
+            if "SellRule" not in existing_cols:
+                conn.execute(text("ALTER TABLE UserStrategies ADD COLUMN SellRule TEXT"))
+                logger.info("Added SellRule column to UserStrategies")
+    except Exception as exc:
+        logger.warning(f"Column check skipped: {exc}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    _ensure_strategy_columns()
     logger.info("Strategy & Trade Ledger Service started")
     yield
 
@@ -29,28 +49,49 @@ def save_strategy(
     current_user: TokenUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    ticker = strat_data.ticker.strip().upper()
-    existing = (
-        db.query(UserStrategy)
-        .filter(
-            UserStrategy.UserID == current_user.user_id,
-            UserStrategy.Ticker == ticker,
-            UserStrategy.StrategyName == strat_data.strategy_name,
+    clean_name = strat_data.strategy_name.strip()
+    ticker = (strat_data.ticker or "PORTFOLIO").strip().upper()
+    is_named_rule = bool(strat_data.buy_rule or strat_data.sell_rule)
+
+    if is_named_rule:
+        existing = (
+            db.query(UserStrategy)
+            .filter(
+                UserStrategy.UserID == current_user.user_id,
+                UserStrategy.StrategyName == clean_name,
+            )
+            .first()
         )
-        .first()
-    )
-    if existing:
-        return {"message": "Strategy already saved", "strategy_id": existing.StrategyID}
+        if existing:
+            existing.BuyRule = strat_data.buy_rule
+            existing.SellRule = strat_data.sell_rule
+            existing.Ticker = ticker
+            db.commit()
+            return {"message": f"Strategy '{clean_name}' updated", "strategy_id": existing.StrategyID}
+    else:
+        existing = (
+            db.query(UserStrategy)
+            .filter(
+                UserStrategy.UserID == current_user.user_id,
+                UserStrategy.Ticker == ticker,
+                UserStrategy.StrategyName == clean_name,
+            )
+            .first()
+        )
+        if existing:
+            return {"message": "Strategy already saved", "strategy_id": existing.StrategyID}
 
     new_strategy = UserStrategy(
         UserID=current_user.user_id,
         Ticker=ticker,
-        StrategyName=strat_data.strategy_name,
+        StrategyName=clean_name,
+        BuyRule=strat_data.buy_rule,
+        SellRule=strat_data.sell_rule,
     )
     db.add(new_strategy)
     db.commit()
     db.refresh(new_strategy)
-    return {"message": "Strategy saved successfully", "strategy_id": new_strategy.StrategyID}
+    return {"message": f"Strategy '{clean_name}' saved successfully", "strategy_id": new_strategy.StrategyID}
 
 
 @app.get("/strategies")
@@ -65,7 +106,13 @@ def get_strategies(
         .all()
     )
     return [
-        {"StrategyID": s.StrategyID, "Ticker": s.Ticker, "StrategyName": s.StrategyName}
+        {
+            "StrategyID": s.StrategyID,
+            "Ticker": s.Ticker,
+            "StrategyName": s.StrategyName,
+            "BuyRule": s.BuyRule or "",
+            "SellRule": s.SellRule or "",
+        }
         for s in strategies
     ]
 

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Index
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Index, Text
 from sqlalchemy.orm import relationship
 from shared.database import Base
 
@@ -42,8 +42,10 @@ class UserStrategy(Base):
 
     StrategyID = Column(Integer, primary_key=True, autoincrement=True)
     UserID = Column(Integer, ForeignKey("Users.UserID", ondelete="CASCADE"), nullable=False, index=True)
-    Ticker = Column(String(50), nullable=False)
-    StrategyName = Column(String(50), nullable=False)
+    Ticker = Column(String(50), nullable=False, default="PORTFOLIO")
+    StrategyName = Column(String(120), nullable=False)
+    BuyRule = Column(Text, nullable=True)
+    SellRule = Column(Text, nullable=True)
     CreatedAt = Column(DateTime, default=_utcnow, nullable=False)
 
     user = relationship("User", back_populates="strategies")

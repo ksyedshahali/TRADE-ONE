@@ -17,16 +17,36 @@ def fetch_historical(
     ticker: str,
     start_date: Optional[datetime.date] = Query(default=None),
     end_date: Optional[datetime.date] = Query(default=None),
+    market: str = Query(default="NSE"),
+    interval: str = Query(default="1d"),
+    from_listing: bool = Query(default=False),
 ):
-    df = get_historical_data(ticker=ticker, start_date=start_date, end_date=end_date)
+    df = get_historical_data(
+        ticker=ticker,
+        start_date=start_date,
+        end_date=end_date,
+        market=market,
+        interval=interval,
+        from_listing=from_listing,
+    )
     if df.empty:
-        raise HTTPException(status_code=404, detail=f"No historical market data found for ticker '{ticker.upper()}'")
+        raise HTTPException(
+            status_code=404,
+            detail=f"No historical market data found for ticker '{ticker.upper()}' ({market}, {interval})",
+        )
 
     records = []
     for dt, row in df.iterrows():
+        if hasattr(dt, "strftime") and interval in {"5m", "15m", "30m", "1h"}:
+            dt_str = dt.strftime("%Y-%m-%d %H:%M")
+        elif hasattr(dt, "isoformat"):
+            dt_str = dt.isoformat()
+        else:
+            dt_str = str(dt)
+
         records.append(
             {
-                "Date": dt.isoformat() if hasattr(dt, "isoformat") else str(dt),
+                "Date": dt_str,
                 "Open": float(row["Open"]),
                 "High": float(row["High"]),
                 "Low": float(row["Low"]),
@@ -36,6 +56,8 @@ def fetch_historical(
         )
     return {
         "ticker": ticker.strip().upper(),
+        "market": market,
+        "interval": interval,
         "count": len(records),
         "records": records,
     }

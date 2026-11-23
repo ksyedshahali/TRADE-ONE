@@ -16,6 +16,22 @@ settings = get_settings()
 DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 
+INTRADAY_INTERVALS = {"5m", "15m", "30m", "1h"}
+VALID_INTERVALS = {"5m", "15m", "30m", "1h", "1d", "1wk", "1mo"}
+MARKET_SUFFIXES = {
+    "NSE": ".NS",
+    "INDIA (NSE)": ".NS",
+    "BSE": ".BO",
+    "INDIA (BSE)": ".BO",
+}
+
+
+def _normalize_market(market: str) -> tuple[str, str]:
+    key = (market or "NSE").strip().upper()
+    suffix = MARKET_SUFFIXES.get(key, ".NS")
+    code = "BSE" if suffix == ".BO" else "NSE"
+    return code, suffix
+
 
 def _get_redis_client():
     if not settings.REDIS_URL:
@@ -31,7 +47,7 @@ def _get_redis_client():
 
 
 def _fetch_from_nse(ticker: str, from_date: datetime.date, to_date: datetime.date) -> pd.DataFrame:
-    """Fetch OHLCV data from NSE via jugaad_data with polite jitter."""
+    """Fetch daily OHLCV data from NSE via jugaad_data with polite jitter."""
     from jugaad_data.nse import stock_df
 
     time.sleep(random.uniform(0.5, 1.5))
@@ -54,18 +70,49 @@ def _fetch_from_nse(ticker: str, from_date: datetime.date, to_date: datetime.dat
     return df[df["Volume"] > 0].dropna()
 
 
-def _fetch_from_yfinance_fallback(ticker: str, from_date: datetime.date, to_date: datetime.date) -> pd.DataFrame:
-    """Fallback to Yahoo Finance (.NS suffix) if NSE directly throttles or blocks."""
+def _fetch_from_yfinance(
+    ticker: str,
+    from_date: Optional[datetime.date],
+    to_date: datetime.date,
+    suffix: str = ".NS",
+    interval: str = "1d",
+    from_listing: bool = False,
+) -> pd.DataFrame:
+    """Fetch OHLCV data from Yahoo Finance across NSE/BSE and 5m..1mo intervals."""
     import yfinance as yf
 
-    yf_symbol = ticker if "." in ticker else f"{ticker}.NS"
-    df_raw = yf.download(
-        yf_symbol,
-        start=from_date.isoformat(),
-        end=(to_date + datetime.timedelta(days=1)).isoformat(),
-        progress=False,
-        auto_adjust=False,
-    )
+    yf_symbol = ticker if "." in ticker else f"{ticker}{suffix}"
+    is_intraday = interval in INTRADAY_INTERVALS
+
+    kwargs: dict = {
+        "interval": interval,
+        "progress": False,
+        "auto_adjust": False,
+    }
+
+    if from_listing and not is_intraday:
+        kwargs["period"] = "max"
+    else:
+        today = datetime.date.today()
+        effective_end = min(to_date, today)
+        if from_date is None:
+            if interval in {"5m", "15m", "30m"}:
+                from_date = effective_end - datetime.timedelta(days=59)
+            elif interval == "1h":
+                from_date = effective_end - datetime.timedelta(days=729)
+            else:
+                from_date = datetime.date(1995, 1, 1)
+        elif interval in {"5m", "15m", "30m"}:
+            min_allowed = today - datetime.timedelta(days=59)
+            from_date = max(from_date, min_allowed)
+        elif interval == "1h":
+            min_allowed = today - datetime.timedelta(days=729)
+            from_date = max(from_date, min_allowed)
+
+        kwargs["start"] = from_date.isoformat()
+        kwargs["end"] = (effective_end + datetime.timedelta(days=1)).isoformat()
+
+    df_raw = yf.download(yf_symbol, **kwargs)
     if df_raw is None or df_raw.empty:
         return pd.DataFrame()
 
@@ -73,7 +120,14 @@ def _fetch_from_yfinance_fallback(ticker: str, from_date: datetime.date, to_date
         df_raw.columns = df_raw.columns.get_level_values(0)
 
     df = df_raw[["Open", "High", "Low", "Close", "Volume"]].copy()
-    df.index = pd.to_datetime(df.index).date
+    idx = pd.to_datetime(df.index)
+    if is_intraday:
+        if idx.tz is not None:
+            idx = idx.tz_convert("Asia/Kolkata").tz_localize(None)
+        df.index = idx
+    else:
+        df.index = idx.date
+
     df.index.name = "DATE"
     df = df.sort_index(ascending=True)
     return df[df["Volume"] > 0].dropna()
@@ -83,46 +137,87 @@ def get_historical_data(
     ticker: str,
     start_date: Optional[datetime.date] = None,
     end_date: Optional[datetime.date] = None,
+    market: str = "NSE",
+    interval: str = "1d",
+    from_listing: bool = False,
 ) -> pd.DataFrame:
-    """Retrieve historical daily OHLCV via Redis -> local CSV -> NSE/yfinance incremental fetch."""
+    """Retrieve historical OHLCV via Redis -> local CSV -> NSE/yfinance."""
     ticker = ticker.strip().upper()
+    if interval not in VALID_INTERVALS:
+        interval = "1d"
+    market_code, suffix = _normalize_market(market)
+    is_intraday = interval in INTRADAY_INTERVALS
+
     if end_date is None:
         end_date = datetime.date.today()
 
-    redis_key = f"tradeone:ohlcv:{ticker}:{end_date.isoformat()}"
+    # For intraday, BSE, weekly/monthly, or full IPO history: use yfinance directly with interval-aware caching
+    if is_intraday or market_code != "NSE" or interval != "1d" or from_listing:
+        cache_tag = f"{market_code}_{interval}"
+        redis_key = f"tradeone:ohlcv:{ticker}:{cache_tag}:{end_date.isoformat()}:{'max' if from_listing else str(start_date)}"
+        redis_client = _get_redis_client()
+
+        if redis_client is not None:
+            try:
+                cached_csv = redis_client.get(redis_key)
+                if cached_csv:
+                    df_redis = pd.read_csv(io.StringIO(cached_csv), index_col="DATE", parse_dates=True)
+                    if not is_intraday:
+                        df_redis.index = df_redis.index.date
+                    return _slice_range(df_redis, None if from_listing else start_date, end_date, is_intraday)
+            except Exception as exc:
+                logger.warning(f"Redis read failed for {ticker}: {exc}")
+
+        try:
+            df = _fetch_from_yfinance(
+                ticker=ticker,
+                from_date=start_date,
+                to_date=end_date,
+                suffix=suffix,
+                interval=interval,
+                from_listing=from_listing,
+            )
+            if not df.empty:
+                _write_redis(redis_client, redis_key, df)
+                return _slice_range(df, None if from_listing else start_date, end_date, is_intraday)
+        except Exception as exc:
+            logger.error(f"yfinance fetch failed for {ticker} ({market_code}, {interval}): {exc}")
+        return pd.DataFrame()
+
+    # Default daily NSE path with Redis + incremental local CSV cache
+    redis_key = f"tradeone:ohlcv:{ticker}:NSE_1d:{end_date.isoformat()}"
     redis_client = _get_redis_client()
 
-    # 1. Check Redis Cache
     if redis_client is not None:
         try:
             cached_csv = redis_client.get(redis_key)
             if cached_csv:
                 df_redis = pd.read_csv(io.StringIO(cached_csv), index_col="DATE", parse_dates=True)
                 df_redis.index = df_redis.index.date
-                return _slice_range(df_redis, start_date, end_date)
+                if start_date is None or df_redis.empty or df_redis.index[0] <= start_date:
+                    return _slice_range(df_redis, start_date, end_date, False)
         except Exception as exc:
             logger.warning(f"Redis read failed for {ticker}: {exc}")
 
-    # 2. Check Local Disk Cache
     cache_path = os.path.join(DATA_DIR, f"{ticker}.csv")
     df_cached = pd.DataFrame()
-    fetch_start = datetime.date(2005, 1, 1)
+    fetch_start = min(start_date, datetime.date(2005, 1, 1)) if start_date else datetime.date(2005, 1, 1)
 
     if os.path.exists(cache_path):
         try:
             df_cached = pd.read_csv(cache_path, index_col="DATE", parse_dates=True)
             df_cached.index = df_cached.index.date
             if not df_cached.empty:
+                needs_earlier = start_date is not None and start_date < df_cached.index[0]
                 last_date = df_cached.index[-1]
-                if last_date >= end_date:
+                if not needs_earlier and last_date >= end_date:
                     _write_redis(redis_client, redis_key, df_cached)
-                    return _slice_range(df_cached, start_date, end_date)
-                fetch_start = last_date + datetime.timedelta(days=1)
+                    return _slice_range(df_cached, start_date, end_date, False)
+                fetch_start = start_date if needs_earlier else (last_date + datetime.timedelta(days=1))
         except Exception as exc:
             logger.warning(f"Disk cache corrupt for {ticker}, rebuilding: {exc}")
             df_cached = pd.DataFrame()
 
-    # 3. Network Fetch (NSE primary, yfinance fallback)
     df_new = pd.DataFrame()
     if fetch_start <= end_date:
         try:
@@ -130,7 +225,7 @@ def get_historical_data(
         except Exception as exc:
             logger.warning(f"NSE fetch failed for {ticker}, attempting yfinance fallback: {exc}")
             try:
-                df_new = _fetch_from_yfinance_fallback(ticker, fetch_start, end_date)
+                df_new = _fetch_from_yfinance(ticker, fetch_start, end_date, suffix=".NS", interval="1d")
             except Exception as yf_exc:
                 logger.error(f"Both NSE and yfinance failed for {ticker}: {yf_exc}")
 
@@ -143,11 +238,11 @@ def get_historical_data(
         df_combined.index.name = "DATE"
         df_combined.to_csv(cache_path)
         _write_redis(redis_client, redis_key, df_combined)
-        return _slice_range(df_combined, start_date, end_date)
+        return _slice_range(df_combined, start_date, end_date, False)
 
     if not df_cached.empty:
         _write_redis(redis_client, redis_key, df_cached)
-        return _slice_range(df_cached, start_date, end_date)
+        return _slice_range(df_cached, start_date, end_date, False)
 
     return pd.DataFrame()
 
@@ -167,12 +262,15 @@ def _slice_range(
     df: pd.DataFrame,
     start_date: Optional[datetime.date],
     end_date: Optional[datetime.date],
+    is_intraday: bool,
 ) -> pd.DataFrame:
     if df.empty:
         return df
     sliced = df
+    idx_dates = pd.to_datetime(sliced.index).date if is_intraday else sliced.index
+    mask = pd.Series(True, index=sliced.index)
     if start_date is not None:
-        sliced = sliced[sliced.index >= start_date]
+        mask &= idx_dates >= start_date
     if end_date is not None:
-        sliced = sliced[sliced.index <= end_date]
-    return sliced.copy()
+        mask &= idx_dates <= end_date
+    return sliced.loc[mask].copy()
