@@ -40,6 +40,43 @@ def test_auth_and_ledger_tenant_isolation_and_cascade():
     # Save strategy & trade for trader1
     s_resp = ledger_client.post("/strategies", json={"ticker": "RUBICON", "strategy_name": "SMA_9"}, headers=trader_hdrs)
     assert s_resp.status_code == 201
+
+    # Save custom strategy with BuyRule & SellRule
+    custom_strat_resp = ledger_client.post(
+        "/strategies",
+        json={
+            "ticker": "PORTFOLIO",
+            "strategy_name": "My Custom Rule",
+            "buy_rule": "Close > SMA(9)",
+            "sell_rule": "Close < SMA(9)",
+        },
+        headers=trader_hdrs,
+    )
+    assert custom_strat_resp.status_code == 201
+
+    # Verify get_strategies returns BuyRule & SellRule
+    strats_list = ledger_client.get("/strategies", headers=trader_hdrs)
+    assert strats_list.status_code == 200
+    names = [s["StrategyName"] for s in strats_list.json()]
+    assert "My Custom Rule" in names
+    custom_strat_data = next(s for s in strats_list.json() if s["StrategyName"] == "My Custom Rule")
+    assert custom_strat_data["BuyRule"] == "Close > SMA(9)"
+    assert custom_strat_data["SellRule"] == "Close < SMA(9)"
+
+    # Update existing custom strategy
+    update_resp = ledger_client.post(
+        "/strategies",
+        json={
+            "ticker": "PORTFOLIO",
+            "strategy_name": "My Custom Rule",
+            "buy_rule": "Close > SMA(20)",
+            "sell_rule": "Close < SMA(20)",
+        },
+        headers=trader_hdrs,
+    )
+    assert update_resp.status_code in (200, 201)
+    assert "updated" in update_resp.json()["message"]
+
     t_resp = ledger_client.post(
         "/trades",
         json={
