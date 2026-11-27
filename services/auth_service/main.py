@@ -40,9 +40,10 @@ def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depend
     if not user or not verify_password(form_data.password, user.PasswordHash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect username or password")
 
-    token = create_access_token(user_id=user.UserID, username=user.Username, role=user.Role)
-    logger.info(f"Issued JWT for user={user.Username} role={user.Role}")
-    return {"access_token": token, "token_type": "bearer", "role": user.Role, "user_id": user.UserID}
+    role = (user.Role or "user").strip().lower()
+    token = create_access_token(user_id=user.UserID, username=user.Username, role=role)
+    logger.info(f"Issued JWT for user={user.Username} role={role}")
+    return {"access_token": token, "token_type": "bearer", "role": role, "user_id": user.UserID}
 
 
 @app.post("/register", status_code=status.HTTP_201_CREATED)
@@ -80,7 +81,7 @@ def get_user_me(current_user: TokenUser = Depends(get_current_user), db: Session
         "LastName": user.LastName,
         "Email": user.Email,
         "DOB": user.DOB,
-        "Role": user.Role,
+        "Role": (user.Role or "user").strip().lower(),
         "KiteConnected": bool(user.KiteAccessTokenEncrypted),
     }
 

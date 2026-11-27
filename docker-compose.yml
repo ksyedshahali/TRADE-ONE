@@ -1,0 +1,213 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tradeone-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tradeone}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your local .env}
+      POSTGRES_DB: ${POSTGRES_DB:-tradeone_db}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tradeone} -d ${POSTGRES_DB:-tradeone_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - tradeone-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: tradeone-redis
+    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - tradeone-net
+
+  auth-service:
+    build:
+      context: .
+      dockerfile: services/auth_service/Dockerfile
+    container_name: tradeone-auth
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-tradeone}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tradeone_db}
+      SQLSERVER_ODBC_STR: ""
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - tradeone-net
+
+  broker-service:
+    build:
+      context: .
+      dockerfile: services/broker_service/Dockerfile
+    container_name: tradeone-broker
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-tradeone}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tradeone_db}
+      SQLSERVER_ODBC_STR: ""
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - tradeone-net
+
+  ledger-service:
+    build:
+      context: .
+      dockerfile: services/ledger_service/Dockerfile
+    container_name: tradeone-ledger
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-tradeone}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tradeone_db}
+      SQLSERVER_ODBC_STR: ""
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - tradeone-net
+
+  market-data-service:
+    build:
+      context: .
+      dockerfile: services/market_data_service/Dockerfile
+    container_name: tradeone-market-data
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - market_csv_cache:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - tradeone-net
+
+  engine-service:
+    build:
+      context: .
+      dockerfile: services/engine_service/Dockerfile
+    container_name: tradeone-engine
+    env_file:
+      - .env
+    environment:
+      MARKET_DATA_SERVICE_URL: http://market-data-service:8002
+    depends_on:
+      - market-data-service
+    networks:
+      - tradeone-net
+
+  ai-assistant:
+    build:
+      context: .
+      dockerfile: services/ai_assistant/Dockerfile
+    container_name: tradeone-ai-assistant
+    env_file:
+      - .env
+    environment:
+      AI_CACHE_DB: /app/data/ai_cache.db
+    volumes:
+      - ai_cache_data:/app/data
+    networks:
+      - tradeone-net
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    container_name: tradeone-gateway
+    env_file:
+      - .env
+    environment:
+      AUTH_SERVICE_URL: http://auth-service:8001
+      MARKET_DATA_SERVICE_URL: http://market-data-service:8002
+      ENGINE_SERVICE_URL: http://engine-service:8003
+      BROKER_SERVICE_URL: http://broker-service:8004
+      LEDGER_SERVICE_URL: http://ledger-service:8005
+      AI_ASSISTANT_URL: http://ai-assistant:8006
+      FRONTEND_URL: http://localhost:8501
+    ports:
+      - "8000:8000"
+    depends_on:
+      - auth-service
+      - market-data-service
+      - engine-service
+      - broker-service
+      - ledger-service
+      - ai-assistant
+    networks:
+      - tradeone-net
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: tradeone-frontend
+    env_file:
+      - .env
+    environment:
+      GATEWAY_URL: http://gateway:8000
+      NSE_SYMBOLS_CACHE_PATH: /app/data/nse_symbols_cache.csv
+    ports:
+      - "8501:8501"
+    depends_on:
+      - gateway
+    networks:
+      - tradeone-net
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: tradeone-prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      - gateway
+    networks:
+      - tradeone-net
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: tradeone-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in your local .env}
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - tradeone-net
+
+networks:
+  tradeone-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  market_csv_cache:
+  ai_cache_data:
+  prometheus_data:
+  grafana_data:

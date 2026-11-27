@@ -1,5 +1,6 @@
 import streamlit as st
 import api_client
+from session_cookie import begin_authenticated_session
 
 
 def render_auth_ui():
@@ -34,10 +35,11 @@ def render_auth_ui():
                     res = api_client.post("/api/auth/token", data={"username": user, "password": pwd})
                     if res.status_code == 200:
                         data = res.json()
-                        st.session_state.token = data["access_token"]
-                        st.session_state.role = data["role"]
-                        st.session_state.username = user
-                        st.session_state["_pending_cookie_set"] = data["access_token"]
+                        begin_authenticated_session(
+                            access_token=data["access_token"],
+                            username=user.strip(),
+                            role=data.get("role", "user"),
+                        )
                         st.rerun()
                     else:
                         st.error(res.json().get("detail", "Invalid credentials."))

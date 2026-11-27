@@ -27,9 +27,3 @@ __pycache__/
 *.db-shm
 *.db-journal
 *.log
-
-__pycache__/
-*.db-wal
-*.db-shm
-*.db-journal
-*.log

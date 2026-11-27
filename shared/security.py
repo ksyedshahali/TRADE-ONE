@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-import bcrypt
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, HTTPException, status
@@ -23,10 +22,14 @@ class TokenUser:
 
 
 def hash_password(password: str) -> str:
+    import bcrypt
+
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("utf-8")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
+    import bcrypt
+
     try:
         return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
     except Exception:
@@ -57,7 +60,7 @@ def decode_access_token(token: str) -> TokenUser:
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid authentication token payload.",
             )
-        return TokenUser(user_id=int(user_id), username=str(username), role=str(role))
+        return TokenUser(user_id=int(user_id), username=str(username), role=str(role or "user"))
     except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -75,7 +78,7 @@ def get_current_user(token: str = Depends(oauth2_scheme)) -> TokenUser:
 
 
 def require_admin(current_user: TokenUser = Depends(get_current_user)) -> TokenUser:
-    if current_user.role != "admin":
+    if (current_user.role or "").strip().lower() != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin access required.",

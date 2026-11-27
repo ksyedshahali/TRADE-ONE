@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from shared.config import get_settings
 from shared.observability import attach_observability, setup_logging
-from shared.security import TokenUser, get_current_user
+from shared.security import TokenUser, get_current_user, require_admin
 
 logger = setup_logging("api-gateway")
 settings = get_settings()
@@ -180,12 +180,14 @@ async def proxy_auth(path: str, request: Request):
 
 
 @app.api_route("/api/users", methods=["GET", "POST"])
-async def proxy_users_root(request: Request, current_user: TokenUser = Depends(get_current_user)):
+async def proxy_users_root(request: Request, admin_user: TokenUser = Depends(require_admin)):
     return await _proxy(request, settings.AUTH_SERVICE_URL, "/users")
 
 
 @app.api_route("/api/users/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy_users(path: str, request: Request, current_user: TokenUser = Depends(get_current_user)):
+    if path.strip("/") != "me":
+        require_admin(current_user)
     return await _proxy(request, settings.AUTH_SERVICE_URL, f"/users/{path}")
 
 

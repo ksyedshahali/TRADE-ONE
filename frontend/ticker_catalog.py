@@ -6,7 +6,9 @@ import urllib.request
 import pandas as pd
 import streamlit as st
 
-_CACHE_FILE = os.path.join(os.path.dirname(__file__), "..", "data", "nse_symbols_cache.csv")
+_CACHE_FILE = os.getenv("NSE_SYMBOLS_CACHE_PATH", "").strip() or os.path.join(
+    os.path.dirname(__file__), "..", "data", "nse_symbols_cache.csv"
+)
 _NSE_EQUITY_CSV_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
 
 _FALLBACK_TICKERS = [
