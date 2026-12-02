@@ -8,11 +8,9 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 env:
-  AWS_REGION: ${{ vars.AWS_REGION }}
-  ECR_ROLE_ARN: ${{ vars.AWS_ROLE_ARN_ECR_PUSH }}
+  AWS_REGION: us-east-2
 
 jobs:
   validate:
@@ -20,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Check Python syntax
         run: |
@@ -31,20 +29,65 @@ jobs:
     needs: validate
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - name: gateway
+            repo: tradeone/gateway
+            dockerfile: gateway/Dockerfile
+            context: .
+          - name: auth
+            repo: tradeone/auth
+            dockerfile: services/auth_service/Dockerfile
+            context: .
+          - name: market-data
+            repo: tradeone/market-data
+            dockerfile: services/market_data_service/Dockerfile
+            context: .
+          - name: engine
+            repo: tradeone/engine
+            dockerfile: services/engine_service/Dockerfile
+            context: .
+          - name: broker
+            repo: tradeone/broker
+            dockerfile: services/broker_service/Dockerfile
+            context: .
+          - name: ledger
+            repo: tradeone/ledger
+            dockerfile: services/ledger_service/Dockerfile
+            context: .
+          - name: ai-assistant
+            repo: tradeone/ai-assistant
+            dockerfile: services/ai_assistant/Dockerfile
+            context: .
+          - name: frontend
+            repo: tradeone/frontend
+            dockerfile: frontend/Dockerfile
+            context: .
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ env.ECR_ROLE_ARN }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Verify ECR access
+      - name: Build and push ${{ matrix.service.name }}
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ matrix.service.repo }}
+          IMAGE_TAG: ${{ github.sha }}
         run: |
-          aws ecr describe-repositories --repository-names tradeone/gateway tradeone/engine
+          docker build \
+            -f ${{ matrix.service.dockerfile }} \
+            -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
+            ${{ matrix.service.context }}
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
