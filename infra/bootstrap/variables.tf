@@ -7,7 +7,7 @@ variable "aws_region" {
 variable "github_repo" {
   description = "GitHub repository allowed to assume OIDC roles (owner/repo)"
   type        = string
-  default     = "ksyedshahali/trade-one"
+  default     = "ksyedshahali/TRADE-ONE"
 }
 
 variable "github_environment" {
