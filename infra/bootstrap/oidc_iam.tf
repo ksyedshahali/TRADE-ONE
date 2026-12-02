@@ -1,3 +1,17 @@
+locals {
+  github_repo_parts = split("/", var.github_repo)
+  github_owner      = local.github_repo_parts[0]
+  github_repo_name  = local.github_repo_parts[1]
+  has_immutable_ids = var.github_owner_id != "" && var.github_repo_id != ""
+  github_sub_test   = local.has_immutable_ids ? "StringEquals" : "StringLike"
+  github_sub_prefixes = local.has_immutable_ids ? [
+    "${local.github_owner}@${var.github_owner_id}/${local.github_repo_name}@${var.github_repo_id}"
+    ] : [
+    var.github_repo,
+    "${local.github_owner}@*/${local.github_repo_name}@*"
+  ]
+}
+
 # 1. GitHub Actions OIDC Identity Provider
 resource "aws_iam_openid_connect_provider" "github" {
   url            = "https://token.actions.githubusercontent.com"
@@ -24,9 +38,9 @@ data "aws_iam_policy_document" "ecr_push_trust" {
     }
 
     condition {
-      test     = "StringEquals"
+      test     = local.github_sub_test
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:ref:refs/heads/main"]
+      values   = [for prefix in local.github_sub_prefixes : "repo:${prefix}:ref:refs/heads/main"]
     }
   }
 }
@@ -88,12 +102,14 @@ data "aws_iam_policy_document" "tf_plan_trust" {
     }
 
     condition {
-      test     = "StringLike"
+      test     = local.github_sub_test
       variable = "token.actions.githubusercontent.com:sub"
-      values = [
-        "repo:${var.github_repo}:pull_request",
-        "repo:${var.github_repo}:ref:refs/heads/main"
-      ]
+      values = flatten([
+        for prefix in local.github_sub_prefixes : [
+          "repo:${prefix}:pull_request",
+          "repo:${prefix}:ref:refs/heads/main"
+        ]
+      ])
     }
   }
 }
@@ -157,9 +173,9 @@ data "aws_iam_policy_document" "tf_apply_trust" {
     }
 
     condition {
-      test     = "StringEquals"
+      test     = local.github_sub_test
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:environment:${var.github_environment}"]
+      values   = [for prefix in local.github_sub_prefixes : "repo:${prefix}:environment:${var.github_environment}"]
     }
   }
 }

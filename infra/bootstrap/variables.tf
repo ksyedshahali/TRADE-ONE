@@ -10,6 +10,18 @@ variable "github_repo" {
   default     = "ksyedshahali/TRADE-ONE"
 }
 
+variable "github_owner_id" {
+  description = "Immutable GitHub owner numeric ID for strict OIDC sub pinning"
+  type        = string
+  default     = "237889435"
+}
+
+variable "github_repo_id" {
+  description = "Immutable GitHub repository numeric ID for strict OIDC sub pinning"
+  type        = string
+  default     = "1464946957"
+}
+
 variable "github_environment" {
   description = "Protected GitHub Environment required for terraform apply/destroy"
   type        = string
