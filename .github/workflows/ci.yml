@@ -22,14 +22,21 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade pip pytest
+          find . -maxdepth 3 -name "requirements*.txt" -not -path "*/.*/*" -print0 | while IFS= read -r -d '' req; do
+            echo "Installing $req"
+            python3 -m pip install -r "$req"
+          done
+
       - name: Check Python syntax
         run: python3 -m compileall -q .
 
       - name: Run pytest
         run: |
-          python3 -m pip install --upgrade pip pytest
           set +e
-          pytest -q
+          PYTHONPATH=. python3 -m pytest -q
           rc=$?
           set -e
           if [ "$rc" -eq 5 ]; then
