@@ -9,26 +9,59 @@ on:
 permissions:
   contents: read
 
-env:
-  AWS_REGION: us-east-2
-
 jobs:
   validate:
-    name: Validate Repository
+    name: Validate & Test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Check Python syntax
+        run: python3 -m compileall -q .
+
+      - name: Run pytest
         run: |
-          python3 -m compileall -q .
+          python3 -m pip install --upgrade pip pytest
+          set +e
+          pytest -q
+          rc=$?
+          set -e
+          if [ "$rc" -eq 5 ]; then
+            echo "No pytest tests collected yet — continuing."
+          else
+            exit "$rc"
+          fi
+
+  trivy-fs:
+    name: Trivy Filesystem Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Run Trivy vulnerability & misconfig scan
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          severity: "CRITICAL,HIGH"
+          ignore-unfixed: true
+          exit-code: "0"
 
   ecr-push:
-    name: Build & Push ECR Images (main)
-    needs: validate
+    name: Build, Scan & Push ECR Images (main)
+    needs: [validate, trivy-fs]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -69,18 +102,17 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Configure AWS Credentials
+      - name: Configure AWS Credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v6
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_ECR_PUSH }}
+          aws-region: ${{ vars.AWS_REGION }}
 
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build and push ${{ matrix.service.name }}
+      - name: Build ${{ matrix.service.name }}
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           ECR_REPOSITORY: ${{ matrix.service.repo }}
@@ -90,4 +122,18 @@ jobs:
             -f ${{ matrix.service.dockerfile }} \
             -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
             ${{ matrix.service.context }}
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+
+      - name: Scan ${{ matrix.service.name }} image with Trivy
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          image-ref: "${{ steps.login-ecr.outputs.registry }}/${{ matrix.service.repo }}:${{ github.sha }}"
+          severity: "CRITICAL,HIGH"
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Push ${{ matrix.service.name }} to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ matrix.service.repo }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
