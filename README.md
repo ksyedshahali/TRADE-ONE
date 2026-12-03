@@ -118,3 +118,5 @@ pytest -v
 - [ ] **Infrastructure as Code (AWS):** Modular Terraform provisioning VPC (public/private subnets, NAT, ALB), Amazon EKS, RDS, ECR, and AWS Secrets Manager with remote S3 state.
 - [ ] **CI/CD & GitOps:** GitHub Actions pipeline with AWS OIDC running `pytest`, Trivy container scanning, ECR publishing, and Helm/Argo CD deployment.
 - [ ] **Production Hardening:** Move Gateway rate limiting to Redis, enforce Kubernetes `NetworkPolicies`, and add broker-to-ledger idempotency reconciliation.
+
+- CI/CD: Keyless AWS OIDC authentication enabled for ECR and Terraform.
