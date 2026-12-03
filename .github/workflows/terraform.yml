@@ -17,7 +17,6 @@ permissions:
   contents: read
 
 env:
-  AWS_REGION: us-east-2
   TF_IN_AUTOMATION: "true"
 
 jobs:
@@ -25,6 +24,9 @@ jobs:
     name: Terraform Plan
     if: inputs.action == 'plan'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     defaults:
       run:
         shell: bash
@@ -33,12 +35,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Configure AWS Credentials
+      - name: Configure AWS Credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v6
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_TF_PLAN }}
+          aws-region: ${{ vars.AWS_REGION }}
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v4
@@ -46,13 +47,16 @@ jobs:
       - name: Terraform Init and Plan
         run: |
           terraform init -input=false
-          terraform plan -input=false
+          terraform plan -input=false -no-color
 
   apply:
     name: Terraform Apply / Destroy
     if: inputs.action == 'apply' || inputs.action == 'destroy'
     environment: aws-ephemeral
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     defaults:
       run:
         shell: bash
@@ -61,12 +65,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Configure AWS Credentials
+      - name: Configure AWS Credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v6
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_TF_APPLY }}
+          aws-region: ${{ vars.AWS_REGION }}
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v4
