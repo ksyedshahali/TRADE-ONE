@@ -5,7 +5,7 @@
 Designed for Docker, Kubernetes, Terraform, and Prometheus/Grafana observability—separating CPU-bound quantitative backtesting, mission-critical broker execution, and high-latency LLM research into independently scalable services (`ksyedshahali/TRADE-ONE`, AWS Account `<AWS_ACCOUNT_ID>`, Region `us-east-2`).
 
 > **Build Status Key**
-> - **Live (Days 1–2):** 8-microservice architecture, Dockerfiles & Compose stack (PostgreSQL, Redis, Prometheus, Grafana), GitHub Actions CI/CD (`pytest`, Trivy FS/image scans, Amazon ECR pushes, Terraform workflows), and keyless AWS OIDC authentication with zero static AWS secrets.
+> - **Live (Days 1–2):** 8-microservice architecture, normalized 3NF relational schema with Alembic migrations, Dockerfiles & Compose stack (PostgreSQL, Redis, Prometheus, Grafana), GitHub Actions CI/CD (`pytest`, Trivy FS/image scans, Amazon ECR pushes, Terraform workflows), and keyless AWS OIDC authentication with zero static AWS secrets.
 > - **Target (Days 3–4):** AWS VPC networking (Public/Private Subnets, ALB, NAT Gateway), Amazon EKS cluster deployment, managed RDS/Redis, and cluster-wide Prometheus + Grafana observability stack.
 
 ---
@@ -14,11 +14,12 @@ Designed for Docker, Kubernetes, Terraform, and Prometheus/Grafana observability
 
 | Flow | Layer | Status | Core Components |
 | :--- | :--- | :--- | :--- |
-| **1. Application & Data Architecture** | Application & Data | **Live** | Streamlit Frontend (`:8501`), FastAPI Gateway (`:8000`) + 6 Backend Services, Redis, SQLite / PostgreSQL / MS SQL Server, `jugaad_data`, `yfinance`, Zerodha Kite, Gemini |
-| **2. Docker, Local Observability & ECR Flow** | Container Packaging & Metrics | **Live** | 8 Dockerfiles, `docker-compose.yml` (`tradeone-net`, PostgreSQL, Redis, Prometheus, Grafana), Trivy (`v0.35.0`), 8 Private Amazon ECR Repos |
-| **3. GitHub Actions CI/CD & Terraform** | Automation & IaC | **Live** | `ci.yml`, `tf-plan.yml`, `terraform.yml`, `pytest`, Trivy FS/IaC Scan, `aws-ephemeral` Environment |
-| **4. AWS Keyless OIDC Flow** | Cloud Identity & Security | **Live** | GitHub OIDC Provider, Immutable Repo Subject Claim, AWS STS, 3 Least-Privilege IAM Roles, S3 Remote State, CloudTrail |
-| **5. Cloud Runtime & Observability** | AWS Networking, EKS & Monitoring | **Target (Next Phase)** | AWS VPC (`us-east-2`), ALB (L7), NAT Gateway (IPv4 Egress), Amazon EKS Worker Nodes, Managed RDS, Prometheus, Grafana |
+| **1. Application & Data Architecture** | Application & Microservices | **Live** | Streamlit Frontend (`:8501`), FastAPI Gateway (`:8000`) + 6 Backend Services, Redis, SQLite / PostgreSQL / MS SQL Server, `jugaad_data`, `yfinance`, Zerodha Kite, Gemini |
+| **2. Database, Migrations & Normalization** | Persistence, Schema & Caching | **Live** | SQLAlchemy ORM, Alembic Migrations (`0001_initial` → `0002_strategy_rules`), Normalized 3NF Schema (`Users`, `UserStrategies`, `TradeLogs`), Redis/CSV Market Cache & 24h SQLite AI Cache |
+| **3. Docker, Local Observability & ECR Flow** | Container Packaging & Metrics | **Live** | 8 Dockerfiles, `docker-compose.yml` (`tradeone-net`, PostgreSQL, Redis, Prometheus, Grafana), Trivy (`v0.35.0`), 8 Private Amazon ECR Repos |
+| **4. GitHub Actions CI/CD & Terraform** | Automation & IaC | **Live** | `ci.yml`, `tf-plan.yml`, `terraform.yml`, `pytest`, Trivy FS/IaC Scan, `aws-ephemeral` Environment |
+| **5. AWS Keyless OIDC Flow** | Cloud Identity & Security | **Live** | GitHub OIDC Provider, Immutable Repo Subject Claim, AWS STS, 3 Least-Privilege IAM Roles, S3 Remote State, CloudTrail |
+| **6. Cloud Runtime & Observability** | AWS Networking, EKS & Monitoring | **Target (Next Phase)** | AWS VPC (`us-east-2`), ALB (L7), NAT Gateway (IPv4 Egress), Amazon EKS Worker Nodes, Managed RDS, Prometheus, Grafana |
 
 ---
 
@@ -108,7 +109,135 @@ flowchart LR
 
 ---
 
-## 2. Docker Containerization, Local Observability & Amazon ECR Flow (Live)
+## 2. Database Architecture, Data Flow & Normalization (Live)
+
+Financial and trading workloads require **ACID transactions** and strict referential integrity for user accounts, strategy rules, and trade audit logs, whereas market OHLCV series and AI equity briefs prioritize **low-latency reads**. Trade One separates persistence across purpose-built storage tiers and keeps its core relational schema (`shared/models.py`) normalized to **Third Normal Form (3NF)** under version-controlled **Alembic** migrations (`alembic/versions/`).
+
+### 2A. Database Access, Migration & Multi-Tier Storage Flow
+
+```mermaid
+flowchart LR
+    subgraph Writers["Relational Domain Services"]
+        direction TB
+        S_AUTH["auth-service (:8001)<br/>Users & RBAC"]
+        S_BRK["broker-service (:8004)<br/>Fernet Kite Token Storage"]
+        S_LDG["ledger-service (:8005)<br/>Strategies & Confirmed Trades"]
+    end
+
+    subgraph SchemaOps["Schema Lifecycle"]
+        ALEMBIC["Alembic Migrations<br/>(alembic/versions/)<br/>0001_initial → 0002_strategy_rules"]
+    end
+
+    subgraph RelDB["Primary Relational DB (SQLAlchemy — ACID / 3NF)"]
+        direction TB
+        T_USERS["Users"]
+        T_STRAT["UserStrategies"]
+        T_TRD["TradeLogs"]
+    end
+
+    subgraph FastTiers["Non-Relational Cache Tiers (Read-Optimized)"]
+        direction TB
+        L1["Layer 1: Redis (:6379)<br/>Hot OHLCV Frames (TTL)"]
+        L2["Layer 2: Local CSV<br/>Incremental Disk Cache (data/)"]
+        L3["SQLite 24h Cache<br/>ai_analysis_cache (schema_version=4)"]
+    end
+
+    S_AUTH -->|"SQLAlchemy ORM"| T_USERS
+    S_BRK -->|"KiteAccessTokenEncrypted"| T_USERS
+    S_LDG -->|"SQLAlchemy ORM"| T_STRAT
+    S_LDG -->|"ACID Write"| T_TRD
+    ALEMBIC -.->|"alembic upgrade head"| RelDB
+
+    MKT_SVC["market-data-service (:8002)"] -->|"Cache Hit / Miss"| L1 --> L2
+    AI_SVC["ai-assistant (:8006)"] -->|"24h Lookup"| L3
+```
+
+### 2B. Normalized Entity-Relationship Diagram (ERD — 3NF)
+
+Matches the exact SQLAlchemy models in `shared/models.py` and Alembic migrations `0001_initial_schema.py` + `0002_add_strategy_rules.py`. Foreign keys enforce `ON DELETE CASCADE` (with `PRAGMA foreign_keys=ON` enabled on SQLite in `shared/database.py`), and composite indexes accelerate per-user queries (`ix_user_strategies_user_ticker`, `ix_trade_logs_user_created`).
+
+```mermaid
+erDiagram
+    Users ||--o{ UserStrategies : "owns (ON DELETE CASCADE)"
+    Users ||--o{ TradeLogs : "logs (ON DELETE CASCADE)"
+
+    Users {
+        int UserID PK "autoincrement"
+        varchar FirstName "max 50, nullable"
+        varchar LastName "max 50, nullable"
+        varchar DOB "max 20, nullable"
+        varchar Email UK "max 100, indexed, nullable"
+        varchar Username UK "max 50, indexed, NOT NULL"
+        varchar PasswordHash "max 255, bcrypt hash"
+        varchar Role "max 20, default user"
+        varchar KiteAccessTokenEncrypted "max 512, Fernet-encrypted"
+        datetime CreatedAt "UTC timestamp"
+    }
+
+    UserStrategies {
+        int StrategyID PK "autoincrement"
+        int UserID FK "FK to Users.UserID, indexed"
+        varchar Ticker "max 50, default PORTFOLIO"
+        varchar StrategyName "max 120, NOT NULL"
+        text BuyRule "nullable (0002 migration)"
+        text SellRule "nullable (0002 migration)"
+        datetime CreatedAt "UTC timestamp"
+    }
+
+    TradeLogs {
+        int TradeID PK "autoincrement"
+        int UserID FK "FK to Users.UserID, indexed"
+        varchar BrokerOrderID "max 100, indexed, nullable"
+        varchar Ticker "max 50, NOT NULL"
+        varchar EntryDate "max 20, nullable"
+        float EntryPrice "nullable"
+        varchar ExitDate "max 20, nullable"
+        float ExitPrice "nullable"
+        float PnL "nullable"
+        int BarsHeld "default 0, NOT NULL"
+        varchar OrderStatus "max 50, nullable"
+        varchar Status "max 50, nullable"
+        datetime CreatedAt "UTC timestamp"
+    }
+```
+
+> **Standalone SQLite Cache Table (`services/ai_assistant/main.py`):** The AI Analyst service maintains an independent `ai_analysis_cache` table (`ticker TEXT PRIMARY KEY`, `payload_json TEXT NOT NULL`, `updated_at REAL NOT NULL`) outside the relational core with a 24-hour TTL and `CACHE_SCHEMA_VERSION = 4` invalidation.
+
+### 2C. Database Normalization Flow (Unnormalized → 1NF → 2NF → 3NF)
+
+How Trade One structures persistence to eliminate insert, update, and delete anomalies while keeping read-heavy time-series and LLM payloads out of the transactional database:
+
+```mermaid
+flowchart TD
+    UNF["Unnormalized Flat Record (UNF)<br/>Single flat sheet mixing Username, Email, Role,<br/>encrypted Kite token, comma-separated strategies, and trade fills"]
+
+    NF1["First Normal Form (1NF) — Atomic Values<br/>- Remove repeating groups and multi-valued cells<br/>- Store one atomic value per column<br/>- Assign integer autoincrement Primary Keys (UserID, StrategyID, TradeID)"]
+
+    NF2["Second Normal Form (2NF) — Remove Partial Dependencies<br/>- Every non-key column depends on the table's full Primary Key<br/>- Isolate identity and encrypted broker session in Users<br/>- Separate rule definitions into UserStrategies and executions into TradeLogs"]
+
+    NF3["Third Normal Form (3NF) — Remove Transitive Dependencies<br/>- Non-key columns depend ONLY on their own table's PK<br/>- Updating Email, Role, or KiteAccessTokenEncrypted in Users never rewrites TradeLogs<br/>- Updating BuyRule/SellRule in UserStrategies stays decoupled from historical TradeLogs"]
+
+    CACHE["Polyglot Caching Outside the Relational Core<br/>- High-volume OHLCV series stay in Redis + incremental CSV (data/)<br/>- High-latency AI briefs stay in ai_analysis_cache (SQLite, 24h TTL)"]
+
+    UNF -->|"Eliminate repeating groups"| NF1
+    NF1 -->|"Eliminate partial dependencies"| NF2
+    NF2 -->|"Eliminate transitive dependencies"| NF3
+    NF3 -.->|"Offload non-ACID read workloads"| CACHE
+```
+
+### Database Normalization & Storage Rationale
+
+| Stage / Decision | Problem Prevented | How Trade One Applies It |
+| :--- | :--- | :--- |
+| **1NF (Atomicity)** | Storing comma-separated tickers, rule sets, or multiple trades in one row prevents SQL indexing and reliable PnL queries | Each user (`UserID`), strategy (`StrategyID`), and trade log (`TradeID`) is an atomic row with typed columns and a surrogate primary key. |
+| **2NF (No Partial Dependencies)** | Repeating `Username`, `PasswordHash`, `Role`, and `KiteAccessTokenEncrypted` on every strategy or trade row causes bloat and update drift | User credentials and encrypted Kite tokens live exclusively in `Users`; `UserStrategies` and `TradeLogs` link back via indexed `UserID` foreign keys (`ON DELETE CASCADE`). |
+| **3NF (No Transitive Dependencies)** | Changing a user's `Role` or broker token, or editing a strategy's `BuyRule`/`SellRule`, should never mutate historical trade audit records | `Users`, `UserStrategies`, and `TradeLogs` store facts strictly about their own entity key (`BrokerOrderID`, `EntryPrice`/`ExitPrice`, `PnL`, `OrderStatus` live directly on `TradeLogs`). |
+| **Alembic Migrations** | Manual `ALTER TABLE` statements cause schema drift across local SQLite, Docker PostgreSQL, and MS SQL Server | `alembic/versions/` tracks DDL history (`0001_initial` → `0002_strategy_rules` using `batch_alter_table` for cross-dialect compatibility). |
+| **Polyglot Caching (Redis + CSV + SQLite)** | Storing millions of OHLCV bars or LLM JSON payloads in the primary RDBMS bloats transaction logs and slows order writes | `market-data` caches OHLCV in Redis (`:6379`) + incremental disk CSV (`data/<TICKER>.csv`), and `ai-assistant` caches briefs for 24h in SQLite (`ai_analysis_cache`). |
+
+---
+
+## 3. Docker Containerization, Local Observability & Amazon ECR Flow (Live)
 
 Every microservice is packaged into its own `python:3.13-slim` container image running as a non-root `appuser`. Locally, `docker-compose.yml` wires all 8 application containers together with PostgreSQL 16, Redis 7, Prometheus (`:9090`), and Grafana (`:3000` with a provisioned overview dashboard) over the `tradeone-net` bridge network (while `SQLSERVER_ODBC_STR` remains supported for MS SQL Server). In CI on `main`, images are built cleanly on Ubuntu runners, scanned for `CRITICAL`/`HIGH` vulnerabilities by Trivy, and pushed with immutable Git-SHA tags to 8 private Amazon ECR repositories (with lifecycle policies retaining the last 5 images per service).
 
@@ -117,12 +246,12 @@ flowchart LR
     Code["8 Service Folders<br/>Dockerfile + requirements.txt"] -->|"docker build"| Img["8 Container Images<br/>Tagged with github.sha"]
     Img -->|"Local Compose (tradeone-net)"| Compose["Docker Compose Stack<br/>8 App Services + PostgreSQL + Redis<br/>+ Prometheus (:9090) + Grafana (:3000)"]
     Img -->|"CI on main push"| Trivy["Trivy Image Scanner<br/>aquasecurity/trivy-action v0.35.0<br/>(SHA-Pinned, ignore-unfixed)"]
-    Trivy -->|"OIDC Push via ecr-push role"| ECR["Amazon ECR (us-east-2)<br/><AWS_ACCOUNT_ID>.dkr.ecr.us-east-2<br/>8 Private tradeone/* Repos (Immutable)"]
+    Trivy -->|"OIDC Push via ecr-push role"| ECR["Amazon ECR (us-east-2)<br/>AWS_ACCOUNT_ID.dkr.ecr.us-east-2<br/>8 Private tradeone/* Repos (Immutable)"]
 ```
 
 ---
 
-## 3. GitHub Actions CI/CD & Terraform Workflow (Live)
+## 4. GitHub Actions CI/CD & Terraform Workflow (Live)
 
 All automation lives under `.github/workflows/` and runs with **zero static AWS keys**. Pull requests validate Python syntax, `pytest` suites, Trivy filesystem/IaC scans, and Terraform plans before merging into `main`; destructive Terraform actions (`apply`/`destroy`) are gated manually inside the `aws-ephemeral` GitHub environment.
 
@@ -163,7 +292,7 @@ flowchart TD
 
 ---
 
-## 4. AWS Keyless OIDC & IAM Security Flow (Live)
+## 5. AWS Keyless OIDC & IAM Security Flow (Live)
 
 Static IAM access keys (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) and the legacy `github-tradeone-cicd` IAM user have been completely decommissioned. Both GitHub Actions (configured via `infra/bootstrap/oidc_iam.tf` and `s3_state.tf`) and local CLI administration rely strictly on short-lived credentials.
 
@@ -173,7 +302,7 @@ sequenceDiagram
     participant Runner as GitHub Actions Runner<br/>(id-token: write)
     participant GH_OIDC as GitHub OIDC Provider<br/>(token.actions.githubusercontent.com)
     participant STS as AWS STS<br/>(AssumeRoleWithWebIdentity)
-    participant IAM as AWS IAM Trust Policy<br/>(Account <AWS_ACCOUNT_ID>)
+    participant IAM as AWS IAM Trust Policy<br/>(Account AWS_ACCOUNT_ID)
     participant AWS as AWS Services (us-east-2)<br/>ECR / S3 TF State / Infra
 
     Runner->>GH_OIDC: Request short-lived OIDC JWT
@@ -198,7 +327,7 @@ sequenceDiagram
 
 ---
 
-## 5. Target Cloud Runtime — AWS VPC, EKS & Observability (Target — Next Phase)
+## 6. Target Cloud Runtime — AWS VPC, EKS & Observability (Target — Next Phase)
 
 This is the target production cloud runtime architecture to be provisioned via Terraform (`infra/live`). All application workloads and databases run in **Private Subnets** with no public IPs; only the Application Load Balancer (Layer 7 ingress) and NAT Gateway (IPv4 egress) live in **Public Subnets**.
 
