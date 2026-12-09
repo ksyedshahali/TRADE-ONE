@@ -5,6 +5,9 @@ resource "aws_cloudwatch_log_group" "eks_cluster" {
 }
 
 # EKS Control Plane (Pinned K8s 1.36 Standard Support — $0.10/hr)
+# Intentional: GitHub-hosted runners and local kubectl need API reachability without a paid VPN/bastion; API remains IAM-authenticated via EKS Access Entries.
+#trivy:ignore:AVD-AWS-0040
+#trivy:ignore:AVD-AWS-0041
 resource "aws_eks_cluster" "this" {
   name     = var.cluster_name
   version  = var.kubernetes_version
