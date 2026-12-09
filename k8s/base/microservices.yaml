@@ -1,0 +1,431 @@
+# 1. Streamlit UI Service (Public via ALB /)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ui-service
+  namespace: tradeone
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ui-service
+  template:
+    metadata:
+      labels:
+        app: ui-service
+        tier: frontend
+    spec:
+      containers:
+        - name: ui-service
+          image: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/ui-service:latest
+          ports:
+            - containerPort: 8501
+          env:
+            - name: GATEWAY_URL
+              value: "http://gateway-service:8000"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 300m
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: 8501
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: 8501
+            initialDelaySeconds: 30
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ui-service
+  namespace: tradeone
+spec:
+  selector:
+    app: ui-service
+  ports:
+    - port: 8501
+      targetPort: 8501
+---
+# 2. API Gateway Service (Public via ALB /api)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway-service
+  namespace: tradeone
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gateway-service
+  template:
+    metadata:
+      labels:
+        app: gateway-service
+        tier: edge
+    spec:
+      containers:
+        - name: gateway-service
+          image: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/gateway-service:latest
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - secretRef:
+                name: tradeone-app-secrets
+          env:
+            - name: REDIS_URL
+              value: "redis://redis:6379/0"
+            - name: AUTH_SERVICE_URL
+              value: "http://auth-service:8001"
+            - name: MARKET_DATA_SERVICE_URL
+              value: "http://market-data-service:8002"
+            - name: INDICATORS_SERVICE_URL
+              value: "http://indicators-service:8003"
+            - name: ENGINE_SERVICE_URL
+              value: "http://engine-service:8004"
+            - name: BROKER_SERVICE_URL
+              value: "http://broker-service:8005"
+            - name: RAG_ANALYST_SERVICE_URL
+              value: "http://rag-analyst-service:8006"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 300m
+              memory: 384Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway-service
+  namespace: tradeone
+spec:
+  selector:
+    app: gateway-service
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+# 3. Auth Service (Internal)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service
+  namespace: tradeone
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: auth-service
+  template:
+    metadata:
+      labels:
+        app: auth-service
+        tier: backend
+    spec:
+      containers:
+        - name: auth-service
+          image: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/auth-service:latest
+          ports:
+            - containerPort: 8001
+          envFrom:
+            - secretRef:
+                name: tradeone-app-secrets
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+  namespace: tradeone
+spec:
+  selector:
+    app: auth-service
+  ports:
+    - port: 8001
+      targetPort: 8001
+---
+# 4. Market Data Service (Internal)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: market-data-service
+  namespace: tradeone
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: market-data-service
+  template:
+    metadata:
+      labels:
+        app: market-data-service
+        tier: backend
+    spec:
+      containers:
+        - name: market-data-service
+          image: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/market-data-service:latest
+          ports:
+            - containerPort: 8002
+          env:
+            - name: REDIS_URL
+              value: "redis://redis:6379/0"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 300m
+              memory: 384Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: market-data-service
+  namespace: tradeone
+spec:
+  selector:
+    app: market-data-service
+  ports:
+    - port: 8002
+      targetPort: 8002
+---
+# 5. Indicators Service (Internal)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: indicators-service
+  namespace: tradeone
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: indicators-service
+  template:
+    metadata:
+      labels:
+        app: indicators-service
+        tier: backend
+    spec:
+      containers:
+        - name: indicators-service
+          image: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/indicators-service:latest
+          ports:
+            - containerPort: 8003
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 300m
+              memory: 384Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8003
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: indicators-service
+  namespace: tradeone
+spec:
+  selector:
+    app: indicators-service
+  ports:
+    - port: 8003
+      targetPort: 8003
+---
+# 6. Backtesting Engine Service (Internal — HPA 1->4 @ 60% CPU)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: engine-service
+  namespace: tradeone
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: engine-service
+  template:
+    metadata:
+      labels:
+        app: engine-service
+        tier: backend
+    spec:
+      containers:
+        - name: engine-service
+          image: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/engine-service:latest
+          ports:
+            - containerPort: 8004
+          envFrom:
+            - secretRef:
+                name: tradeone-app-secrets
+          resources:
+            requests:
+              cpu: 150m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8004
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: engine-service
+  namespace: tradeone
+spec:
+  selector:
+    app: engine-service
+  ports:
+    - port: 8004
+      targetPort: 8004
+---
+# 7. Broker Service (Internal)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broker-service
+  namespace: tradeone
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: broker-service
+  template:
+    metadata:
+      labels:
+        app: broker-service
+        tier: backend
+    spec:
+      containers:
+        - name: broker-service
+          image: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/broker-service:latest
+          ports:
+            - containerPort: 8005
+          envFrom:
+            - secretRef:
+                name: tradeone-app-secrets
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8005
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: broker-service
+  namespace: tradeone
+spec:
+  selector:
+    app: broker-service
+  ports:
+    - port: 8005
+      targetPort: 8005
+---
+# 8. RAG Financial Analyst Service (Internal)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-analyst-service
+  namespace: tradeone
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rag-analyst-service
+  template:
+    metadata:
+      labels:
+        app: rag-analyst-service
+        tier: backend
+    spec:
+      containers:
+        - name: rag-analyst-service
+          image: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/rag-analyst-service:latest
+          ports:
+            - containerPort: 8006
+          envFrom:
+            - secretRef:
+                name: tradeone-app-secrets
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 350m
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8006
+            initialDelaySeconds: 15
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rag-analyst-service
+  namespace: tradeone
+spec:
+  selector:
+    app: rag-analyst-service
+  ports:
+    - port: 8006
+      targetPort: 8006

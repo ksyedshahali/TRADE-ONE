@@ -1,0 +1,26 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+  - hpa.yaml
+  - networkpolicy.yaml
+  - ingress.yaml
+
+images:
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/ui-service
+    newTag: latest
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/gateway-service
+    newTag: latest
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/auth-service
+    newTag: latest
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/market-data-service
+    newTag: latest
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/indicators-service
+    newTag: latest
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/engine-service
+    newTag: latest
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/broker-service
+    newTag: latest
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/rag-analyst-service
+    newTag: latest
