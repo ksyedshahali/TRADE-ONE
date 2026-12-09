@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "Terraform action to run"
+        description: "Terraform action to run on infra/live"
         required: true
         default: "plan"
         type: choice
@@ -18,10 +18,11 @@ permissions:
 
 env:
   TF_IN_AUTOMATION: "true"
+  CLUSTER_NAME: "tradeone-eks"
 
 jobs:
   plan:
-    name: Terraform Plan
+    name: Terraform Plan (infra/live)
     if: inputs.action == 'plan'
     runs-on: ubuntu-latest
     permissions:
@@ -30,7 +31,7 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: infra/bootstrap
+        working-directory: infra/live
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -50,7 +51,7 @@ jobs:
           terraform plan -input=false -no-color
 
   apply:
-    name: Terraform Apply / Destroy
+    name: Terraform Apply / Destroy (infra/live)
     if: inputs.action == 'apply' || inputs.action == 'destroy'
     environment: aws-ephemeral
     runs-on: ubuntu-latest
@@ -60,7 +61,7 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: infra/bootstrap
+        working-directory: infra/live
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -74,6 +75,18 @@ jobs:
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v4
 
+      - name: Ingress-First Cleanup (Destroy Only)
+        if: inputs.action == 'destroy'
+        run: |
+          if aws eks update-kubeconfig --region "${{ vars.AWS_REGION }}" --name "$CLUSTER_NAME" 2>/dev/null; then
+            kubectl delete -f ../../k8s/argocd/root-app.yaml --ignore-not-found=true || true
+            kubectl delete ingress --all -n tradeone --ignore-not-found=true || true
+            echo "Waiting 60s for AWS Load Balancer Controller to delete ALB cleanly..."
+            sleep 60
+          else
+            echo "Cluster not reachable or already deleted; proceeding directly to terraform destroy."
+          fi
+
       - name: Terraform Init and Run Action
         run: |
           terraform init -input=false
@@ -82,3 +95,9 @@ jobs:
           else
             terraform apply -input=false -auto-approve
           fi
+
+      - name: Bootstrap Argo CD Root Application (Apply Only)
+        if: inputs.action == 'apply'
+        run: |
+          aws eks update-kubeconfig --region "${{ vars.AWS_REGION }}" --name "$CLUSTER_NAME"
+          kubectl apply -f ../../k8s/argocd/root-app.yaml

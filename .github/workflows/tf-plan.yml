@@ -4,12 +4,12 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - "infra/**"
+      - "infra/live/**"
       - ".github/workflows/tf-plan.yml"
   push:
     branches: [main]
     paths:
-      - "infra/**"
+      - "infra/live/**"
       - ".github/workflows/tf-plan.yml"
 
 permissions:
@@ -20,15 +20,16 @@ env:
 
 jobs:
   plan:
-    name: Terraform Validate & Plan
+    name: Terraform Validate, Trivy IaC & Plan
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     defaults:
       run:
         shell: bash
-        working-directory: infra/bootstrap
+        working-directory: infra/live
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -51,5 +52,42 @@ jobs:
       - name: Terraform Validate
         run: terraform validate
 
+      - name: Trivy IaC Misconfiguration Scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: "config"
+          scan-ref: "infra/live"
+          severity: "CRITICAL"
+          exit-code: "1"
+
       - name: Terraform Plan
-        run: terraform plan -input=false -no-color
+        id: plan
+        run: |
+          set -o pipefail
+          terraform plan -input=false -no-color | tee plan.txt
+
+      - name: Post Terraform Plan to PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const raw = fs.readFileSync('infra/live/plan.txt', 'utf8');
+            const truncated = raw.length > 60000
+              ? raw.slice(0, 60000) + '\n... (truncated; see workflow logs for full output)'
+              : raw;
+            const body = [
+              '### Terraform Plan (`infra/live`)',
+              '<details><summary>Show Plan Output</summary>',
+              '',
+              '```hcl',
+              truncated,
+              '```',
+              '</details>'
+            ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
