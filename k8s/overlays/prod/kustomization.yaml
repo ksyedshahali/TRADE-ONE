@@ -8,19 +8,19 @@ resources:
   - ingress.yaml
 
 images:
-  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/ui-service
-    newTag: latest
-  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/gateway-service
-    newTag: latest
-  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/auth-service
-    newTag: latest
-  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/market-data-service
-    newTag: latest
-  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/indicators-service
-    newTag: latest
-  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/engine-service
-    newTag: latest
-  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/broker-service
-    newTag: latest
-  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/rag-analyst-service
-    newTag: latest
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/frontend
+    newTag: f4bb0be72931ce41d5d18cf1c6af4695e9c9e815
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/gateway
+    newTag: f4bb0be72931ce41d5d18cf1c6af4695e9c9e815
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/auth
+    newTag: f4bb0be72931ce41d5d18cf1c6af4695e9c9e815
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/market-data
+    newTag: f4bb0be72931ce41d5d18cf1c6af4695e9c9e815
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/engine
+    newTag: f4bb0be72931ce41d5d18cf1c6af4695e9c9e815
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/broker
+    newTag: f4bb0be72931ce41d5d18cf1c6af4695e9c9e815
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/ledger
+    newTag: f4bb0be72931ce41d5d18cf1c6af4695e9c9e815
+  - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/ai-assistant
+    newTag: f4bb0be72931ce41d5d18cf1c6af4695e9c9e815

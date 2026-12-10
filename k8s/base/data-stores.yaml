@@ -5,6 +5,8 @@ metadata:
   namespace: tradeone
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: postgres
@@ -31,7 +33,7 @@ spec:
               memory: 512Mi
           readinessProbe:
             exec:
-              command: ["pg_isready", "-U", "tradeone"]
+              command: ["pg_isready", "-U", "tradeone", "-d", "tradeone"]
             initialDelaySeconds: 10
             periodSeconds: 10
 ---
@@ -54,6 +56,8 @@ metadata:
   namespace: tradeone
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: redis
