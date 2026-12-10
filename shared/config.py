@@ -52,7 +52,12 @@ class Settings:
         if self.SQLSERVER_ODBC_STR:
             return f"mssql+pyodbc:///?odbc_connect={urllib.parse.quote_plus(self.SQLSERVER_ODBC_STR)}"
         if self.RAW_DATABASE_URL:
-            return self.RAW_DATABASE_URL
+            url = self.RAW_DATABASE_URL.strip()
+            if url.startswith("postgres://"):
+                return "postgresql+psycopg2://" + url[len("postgres://"):]
+            if url.startswith("postgresql://"):
+                return "postgresql+psycopg2://" + url[len("postgresql://"):]
+            return url
         return "sqlite:///./trade_one_local.db"
 
 

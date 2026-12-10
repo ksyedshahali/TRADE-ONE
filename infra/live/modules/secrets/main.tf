@@ -33,7 +33,7 @@ resource "aws_secretsmanager_secret_version" "app" {
     POSTGRES_USER        = "tradeone"
     POSTGRES_PASSWORD    = random_password.postgres_password.result
     POSTGRES_DB          = "tradeone"
-    DATABASE_URL         = "postgresql://tradeone:${random_password.postgres_password.result}@postgres:5432/tradeone"
+    DATABASE_URL         = "postgresql+psycopg2://tradeone:${random_password.postgres_password.result}@postgres:5432/tradeone"
     GEMINI_API_KEY       = var.gemini_api_key != "" ? var.gemini_api_key : "PLACEHOLDER_SET_VIA_TF_VAR"
     KITE_API_KEY         = var.kite_api_key != "" ? var.kite_api_key : "PLACEHOLDER_DRY_RUN"
     KITE_API_SECRET      = var.kite_api_secret != "" ? var.kite_api_secret : "PLACEHOLDER_DRY_RUN"

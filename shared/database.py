@@ -1,6 +1,11 @@
+import logging
+import time
 from sqlalchemy import create_engine, event, text
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import declarative_base, sessionmaker
 from shared.config import get_settings
+
+logger = logging.getLogger("shared.database")
 
 settings = get_settings()
 db_url = settings.database_url
@@ -33,10 +38,19 @@ def get_db():
         db.close()
 
 
-def init_db() -> None:
+def init_db(max_attempts: int = 6, delay_seconds: float = 2.0) -> None:
     """Create tables if they do not exist (use Alembic for production migrations)."""
     import shared.models  # noqa: F401
-    Base.metadata.create_all(bind=engine)
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            Base.metadata.create_all(bind=engine)
+            return
+        except (OperationalError, IntegrityError, ProgrammingError) as exc:
+            if attempt == max_attempts:
+                raise
+            logger.warning(f"Database init attempt {attempt}/{max_attempts} retrying: {exc}")
+            time.sleep(delay_seconds)
 
 
 def check_db_connection() -> bool:
