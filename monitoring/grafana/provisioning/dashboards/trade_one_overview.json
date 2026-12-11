@@ -1,356 +1,496 @@
 {
-    "annotations":  {
-                        "list":  [
-                                     {
-                                         "builtIn":  1,
-                                         "datasource":  {
-                                                            "type":  "grafana",
-                                                            "uid":  "-- Grafana --"
-                                                        },
-                                         "enable":  true,
-                                         "hide":  true,
-                                         "iconColor":  "rgba(0, 211, 255, 1)",
-                                         "name":  "Annotations \u0026 Alerts",
-                                         "type":  "dashboard"
-                                     }
-                                 ]
-                    },
-    "editable":  true,
-    "fiscalYearStartMonth":  0,
-    "graphTooltip":  0,
-    "id":  null,
-    "liveNow":  false,
-    "panels":  [
-                   {
-                       "datasource":  {
-                                          "type":  "prometheus",
-                                          "uid":  "prometheus"
-                                      },
-                       "fieldConfig":  {
-                                           "defaults":  {
-                                                            "color":  {
-                                                                          "mode":  "thresholds"
-                                                                      },
-                                                            "thresholds":  {
-                                                                               "mode":  "absolute",
-                                                                               "steps":  [
-                                                                                             {
-                                                                                                 "color":  "green",
-                                                                                                 "value":  0
-                                                                                             },
-                                                                                             {
-                                                                                                 "color":  "red",
-                                                                                                 "value":  80
-                                                                                             }
-                                                                                         ]
-                                                                           }
-                                                        }
-                                       },
-                       "gridPos":  {
-                                       "h":  9,
-                                       "w":  8,
-                                       "x":  0,
-                                       "y":  0
-                                   },
-                       "id":  1,
-                       "options":  {
-                                       "colorMode":  "value",
-                                       "graphMode":  "area",
-                                       "justifyMode":  "auto",
-                                       "orientation":  "auto",
-                                       "percentChangeColorMode":  "standard",
-                                       "reduceOptions":  {
-                                                             "calcs":  [
-                                                                           "lastNotNull"
-                                                                       ],
-                                                             "fields":  "",
-                                                             "values":  false
-                                                         },
-                                       "showPercentChange":  false,
-                                       "textMode":  "auto",
-                                       "wideLayout":  true
-                                   },
-                       "pluginVersion":  "13.3.2",
-                       "targets":  [
-                                       {
-                                           "datasource":  {
-                                                              "type":  "prometheus",
-                                                              "uid":  "prometheus"
-                                                          },
-                                           "editorMode":  "code",
-                                           "expr":  "up",
-                                           "legendFormat":  "__auto",
-                                           "range":  true,
-                                           "refId":  "A"
-                                       }
-                                   ],
-                       "title":  "Services Up",
-                       "type":  "stat"
-                   },
-                   {
-                       "datasource":  {
-                                          "type":  "prometheus",
-                                          "uid":  "prometheus"
-                                      },
-                       "fieldConfig":  {
-                                           "defaults":  {
-                                                            "color":  {
-                                                                          "mode":  "thresholds"
-                                                                      },
-                                                            "thresholds":  {
-                                                                               "mode":  "absolute",
-                                                                               "steps":  [
-                                                                                             {
-                                                                                                 "color":  "green",
-                                                                                                 "value":  0
-                                                                                             },
-                                                                                             {
-                                                                                                 "color":  "red",
-                                                                                                 "value":  80
-                                                                                             }
-                                                                                         ]
-                                                                           }
-                                                        }
-                                       },
-                       "gridPos":  {
-                                       "h":  9,
-                                       "w":  8,
-                                       "x":  8,
-                                       "y":  0
-                                   },
-                       "id":  2,
-                       "options":  {
-                                       "colorMode":  "value",
-                                       "graphMode":  "area",
-                                       "justifyMode":  "auto",
-                                       "orientation":  "auto",
-                                       "percentChangeColorMode":  "standard",
-                                       "reduceOptions":  {
-                                                             "calcs":  [
-                                                                           "lastNotNull"
-                                                                       ],
-                                                             "fields":  "",
-                                                             "values":  false
-                                                         },
-                                       "showPercentChange":  false,
-                                       "textMode":  "auto",
-                                       "wideLayout":  true
-                                   },
-                       "pluginVersion":  "13.3.2",
-                       "targets":  [
-                                       {
-                                           "datasource":  {
-                                                              "type":  "prometheus",
-                                                              "uid":  "prometheus"
-                                                          },
-                                           "editorMode":  "code",
-                                           "expr":  "sum by (job) (rate(http_requests_total[5m]))",
-                                           "legendFormat":  "{{job}}",
-                                           "range":  true,
-                                           "refId":  "A"
-                                       }
-                                   ],
-                       "title":  "Requests per Second",
-                       "type":  "stat"
-                   },
-                   {
-                       "datasource":  {
-                                          "type":  "prometheus",
-                                          "uid":  "prometheus"
-                                      },
-                       "fieldConfig":  {
-                                           "defaults":  {
-                                                            "color":  {
-                                                                          "mode":  "palette-classic"
-                                                                      },
-                                                            "custom":  {
-                                                                           "axisBorderShow":  false,
-                                                                           "axisCenteredZero":  false,
-                                                                           "axisColorMode":  "text",
-                                                                           "axisLabel":  "",
-                                                                           "axisPlacement":  "auto",
-                                                                           "barAlignment":  0,
-                                                                           "barWidthFactor":  0.6,
-                                                                           "drawStyle":  "line",
-                                                                           "fillOpacity":  0,
-                                                                           "gradientMode":  "none",
-                                                                           "hideFrom":  {
-                                                                                            "legend":  false,
-                                                                                            "tooltip":  false,
-                                                                                            "viz":  false
-                                                                                        },
-                                                                           "insertNulls":  false,
-                                                                           "lineInterpolation":  "linear",
-                                                                           "lineWidth":  1,
-                                                                           "pointSize":  5,
-                                                                           "scaleDistribution":  {
-                                                                                                     "type":  "linear"
-                                                                                                 },
-                                                                           "showPoints":  "auto",
-                                                                           "showValues":  false,
-                                                                           "spanNulls":  false,
-                                                                           "stacking":  {
-                                                                                            "group":  "A",
-                                                                                            "mode":  "none"
-                                                                                        },
-                                                                           "thresholdsStyle":  {
-                                                                                                   "mode":  "off"
-                                                                                               }
-                                                                       },
-                                                            "thresholds":  {
-                                                                               "mode":  "absolute",
-                                                                               "steps":  [
-                                                                                             {
-                                                                                                 "color":  "green",
-                                                                                                 "value":  0
-                                                                                             },
-                                                                                             {
-                                                                                                 "color":  "red",
-                                                                                                 "value":  80
-                                                                                             }
-                                                                                         ]
-                                                                           }
-                                                        }
-                                       },
-                       "gridPos":  {
-                                       "h":  9,
-                                       "w":  8,
-                                       "x":  16,
-                                       "y":  0
-                                   },
-                       "id":  3,
-                       "options":  {
-                                       "legend":  {
-                                                      "calcs":  [
-
-                                                                ],
-                                                      "displayMode":  "list",
-                                                      "placement":  "bottom",
-                                                      "showLegend":  true
-                                                  },
-                                       "tooltip":  {
-                                                       "hideZeros":  false,
-                                                       "mode":  "single",
-                                                       "sort":  "none"
-                                                   }
-                                   },
-                       "pluginVersion":  "13.3.2",
-                       "targets":  [
-                                       {
-                                           "datasource":  {
-                                                              "type":  "prometheus",
-                                                              "uid":  "prometheus"
-                                                          },
-                                           "editorMode":  "code",
-                                           "expr":  "histogram_quantile(0.95, sum by (le, job) (rate(http_request_duration_seconds_bucket[5m])))",
-                                           "legendFormat":  "{{job}}",
-                                           "range":  true,
-                                           "refId":  "A"
-                                       }
-                                   ],
-                       "title":  "p95 Response Latency (s)",
-                       "type":  "timeseries"
-                   },
-                   {
-                       "datasource":  {
-                                          "type":  "prometheus",
-                                          "uid":  "prometheus"
-                                      },
-                       "fieldConfig":  {
-                                           "defaults":  {
-                                                            "color":  {
-                                                                          "mode":  "thresholds"
-                                                                      },
-                                                            "thresholds":  {
-                                                                               "mode":  "absolute",
-                                                                               "steps":  [
-                                                                                             {
-                                                                                                 "color":  "green",
-                                                                                                 "value":  0
-                                                                                             },
-                                                                                             {
-                                                                                                 "color":  "red",
-                                                                                                 "value":  80
-                                                                                             }
-                                                                                         ]
-                                                                           }
-                                                        }
-                                       },
-                       "gridPos":  {
-                                       "h":  9,
-                                       "w":  8,
-                                       "x":  0,
-                                       "y":  9
-                                   },
-                       "id":  4,
-                       "options":  {
-                                       "displayMode":  "gradient",
-                                       "legend":  {
-                                                      "calcs":  [
-
-                                                                ],
-                                                      "displayMode":  "list",
-                                                      "placement":  "bottom",
-                                                      "showLegend":  false
-                                                  },
-                                       "maxVizHeight":  300,
-                                       "minVizHeight":  16,
-                                       "minVizWidth":  8,
-                                       "namePlacement":  "auto",
-                                       "orientation":  "auto",
-                                       "reduceOptions":  {
-                                                             "calcs":  [
-                                                                           "lastNotNull"
-                                                                       ],
-                                                             "fields":  "",
-                                                             "values":  false
-                                                         },
-                                       "showUnfilled":  true,
-                                       "sizing":  "auto",
-                                       "textMode":  "auto",
-                                       "valueMode":  "color"
-                                   },
-                       "pluginVersion":  "13.3.2",
-                       "targets":  [
-                                       {
-                                           "datasource":  {
-                                                              "type":  "prometheus",
-                                                              "uid":  "prometheus"
-                                                          },
-                                           "editorMode":  "code",
-                                           "expr":  "sum by (job) (rate(http_requests_total{status=~\"5..|5xx\"}[5m]))",
-                                           "legendFormat":  "{{job}}",
-                                           "range":  true,
-                                           "refId":  "A"
-                                       }
-                                   ],
-                       "title":  "5xx Error Rate",
-                       "type":  "bargauge"
-                   }
-               ],
-    "preload":  false,
-    "refresh":  "",
-    "schemaVersion":  42,
-    "time":  {
-                 "from":  "now-15m",
-                 "to":  "now"
-             },
-    "timepicker":  {
-                       "refresh_intervals":  [
-                                                 "5s",
-                                                 "10s",
-                                                 "30s",
-                                                 "1m",
-                                                 "5m",
-                                                 "15m",
-                                                 "30m",
-                                                 "1h",
-                                                 "2h",
-                                                 "1d"
-                                             ]
-                   },
-    "timezone":  "browser",
-    "title":  "Trade One - Microservices Overview",
-    "uid":  "ad5wjdj",
-    "version":  5
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "id": null,
+  "liveNow": false,
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": 0
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          }
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "up",
+          "legendFormat": "{{job}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Services Up",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              },
+              {
+                "color": "red",
+                "value": 80
+              }
+            ]
+          }
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 0
+      },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (job) (rate(http_requests_total[5m]))",
+          "legendFormat": "{{job}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Requests per Second",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "auto"
+          },
+          "unit": "s"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 0
+      },
+      "id": 3,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, job) (rate(http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{job}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "p95 Response Latency (s)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "max": 100,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              },
+              {
+                "color": "yellow",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 5
+              }
+            ]
+          },
+          "unit": "percent"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 8
+      },
+      "id": 4,
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showUnfilled": true
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "100 * sum by (job) (rate(http_requests_total{status=~\"5..|5xx\"}[5m])) / clamp_min(sum by (job) (rate(http_requests_total[5m])), 1e-9)",
+          "legendFormat": "{{job}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "5xx Error Ratio (%)",
+      "type": "bargauge"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "auto"
+          },
+          "unit": "reqps"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 8
+      },
+      "id": 5,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(http_requests_total{job=\"gateway\",status=\"429\"}[5m]))",
+          "legendFormat": "429 Rate Limited",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (status) (rate(http_requests_total{job=\"gateway\",status=~\"4..|4xx\"}[5m]))",
+          "legendFormat": "4xx ({{status}})",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Gateway 429 / 4xx Spike Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "auto"
+          },
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 8
+      },
+      "id": 6,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum by (strategy, market) (rate(tradeone_backtests_total[5m]))",
+          "legendFormat": "{{strategy}} ({{market}})",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Backtests/s by Strategy & Market",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "max": 100,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": 0
+              },
+              {
+                "color": "yellow",
+                "value": 50
+              },
+              {
+                "color": "green",
+                "value": 80
+              }
+            ]
+          },
+          "unit": "percent"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "id": 7,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "100 * sum(rate(tradeone_market_cache_requests_total{result=\"hit\"}[5m])) / clamp_min(sum(rate(tradeone_market_cache_requests_total[5m])), 1e-9)",
+          "legendFormat": "Cache Hit Ratio %",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Market Cache Hit Ratio (%)",
+      "type": "stat"
+    }
+  ],
+  "preload": false,
+  "refresh": "",
+  "schemaVersion": 42,
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "5s",
+      "10s",
+      "30s",
+      "1m",
+      "5m",
+      "15m",
+      "30m",
+      "1h",
+      "2h",
+      "1d"
+    ]
+  },
+  "timezone": "browser",
+  "title": "Trade One - Microservices Overview",
+  "uid": "ad5wjdj",
+  "version": 6
 }

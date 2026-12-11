@@ -3,8 +3,16 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "infra/**"
+      - "README.md"
+      - "docs/**"
   push:
     branches: [main]
+    paths-ignore:
+      - "infra/**"
+      - "README.md"
+      - "docs/**"
 
 permissions:
   contents: read
@@ -45,6 +53,29 @@ jobs:
             exit "$rc"
           fi
 
+  frontend-build:
+    name: Frontend Typecheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend-react
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend-react/package-lock.json
+
+      - name: Install, Typecheck & Build React SPA
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
   trivy-fs:
     name: Trivy Filesystem Scan
     runs-on: ubuntu-latest
@@ -63,7 +94,7 @@ jobs:
 
   ecr-push:
     name: Build, Scan & Push ECR Images (main)
-    needs: [validate, trivy-fs]
+    needs: [validate, frontend-build, trivy-fs]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -103,7 +134,7 @@ jobs:
             context: .
           - name: frontend
             repo: tradeone/frontend
-            dockerfile: frontend/Dockerfile
+            dockerfile: frontend-react/Dockerfile
             context: .
     steps:
       - name: Checkout code

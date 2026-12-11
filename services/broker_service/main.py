@@ -1,8 +1,7 @@
 from contextlib import asynccontextmanager
 from typing import Optional
-from urllib.parse import parse_qs, urlparse
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
@@ -10,9 +9,27 @@ from shared.config import get_settings
 from shared.database import check_db_connection, get_db, init_db
 from shared.models import User
 from shared.observability import attach_observability, setup_logging
-from shared.security import TokenUser, decrypt_secret, encrypt_secret, get_current_user
-from services.broker_service.kite_client import get_kite_instance
-from services.broker_service.schemas import BrokerTokenRequest, OrderRequest
+from shared.security import (
+    TokenUser,
+    decode_access_token,
+    decrypt_secret,
+    encrypt_secret,
+    get_current_user,
+    require_admin,
+)
+from services.broker_service.kite_client import (
+    extract_request_token,
+    get_kite_instance,
+    resolve_user_kite_credentials,
+)
+from services.broker_service.scheduler import run_scheduled_scan, start_scheduler, stop_scheduler
+from services.broker_service.schemas import (
+    BrokerConfigResponse,
+    BrokerConfigUpdate,
+    BrokerTokenRequest,
+    OrderRequest,
+    ScheduledScanRequest,
+)
 
 logger = setup_logging("broker-service")
 settings = get_settings()
@@ -21,12 +38,24 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    if settings.ENABLE_AUTO_TRADE_SCHEDULER:
+        start_scheduler()
     logger.info("Broker Service started (IPv4-pinned Kite Connect)")
-    yield
+    try:
+        yield
+    finally:
+        stop_scheduler()
 
 
 app = FastAPI(title="Trade One - Broker Execution Service", version="2.0.0", lifespan=lifespan)
 attach_observability(app, "broker-service", readiness_check=check_db_connection)
+
+
+def _get_user(user_id: int, db: Session) -> User:
+    user = db.query(User).filter(User.UserID == user_id).first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return user
 
 
 def _get_user_kite_token(user_id: int, db: Session) -> Optional[str]:
@@ -36,10 +65,94 @@ def _get_user_kite_token(user_id: int, db: Session) -> Optional[str]:
     return decrypt_secret(user.KiteAccessTokenEncrypted)
 
 
+def _build_config_response(user: User) -> BrokerConfigResponse:
+    _, _, using_global_fallback = resolve_user_kite_credentials(user)
+    mode = (user.AutoTradeMode or "PAPER").strip().upper()
+    if mode not in ("PAPER", "LIVE"):
+        mode = "PAPER"
+    return BrokerConfigResponse(
+        key_configured=bool(user.KiteApiKeyEncrypted),
+        secret_configured=bool(user.KiteApiSecretEncrypted),
+        token_configured=bool(user.KiteAccessTokenEncrypted),
+        using_global_fallback=using_global_fallback,
+        auto_trade_enabled=bool(user.AutoTradeEnabled),
+        auto_trade_mode=mode,
+    )
+
+
+@app.get("/broker/config", response_model=BrokerConfigResponse)
+def get_broker_config(
+    current_user: TokenUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    user = _get_user(current_user.user_id, db)
+    return _build_config_response(user)
+
+
+@app.put("/broker/config", response_model=BrokerConfigResponse)
+def update_broker_config(
+    payload: BrokerConfigUpdate,
+    current_user: TokenUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    user = _get_user(current_user.user_id, db)
+
+    if payload.clear_credentials:
+        user.KiteApiKeyEncrypted = None
+        user.KiteApiSecretEncrypted = None
+        user.KiteAccessTokenEncrypted = None
+    else:
+        if payload.kite_api_key is not None and payload.kite_api_key.strip():
+            user.KiteApiKeyEncrypted = encrypt_secret(payload.kite_api_key.strip())
+        if payload.kite_api_secret is not None and payload.kite_api_secret.strip():
+            user.KiteApiSecretEncrypted = encrypt_secret(payload.kite_api_secret.strip())
+
+    if payload.auto_trade_enabled is not None:
+        user.AutoTradeEnabled = bool(payload.auto_trade_enabled)
+    if payload.auto_trade_mode is not None:
+        user.AutoTradeMode = payload.auto_trade_mode
+
+    if payload.request_token is not None and payload.request_token.strip():
+        api_key, api_secret, _ = resolve_user_kite_credentials(user)
+        if not api_key or not api_secret:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Kite API key and secret must be configured before exchanging a request token",
+            )
+        try:
+            kite = get_kite_instance(api_key=api_key)
+            req_token = extract_request_token(payload.request_token)
+            session_data = kite.generate_session(req_token, api_secret=api_secret)
+            user.KiteAccessTokenEncrypted = encrypt_secret(session_data["access_token"])
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    db.commit()
+    db.refresh(user)
+    logger.info(f"Updated broker config uid={user.UserID} auto_trade={bool(user.AutoTradeEnabled)} mode={user.AutoTradeMode}")
+    return _build_config_response(user)
+
+
 @app.get("/broker/login-url")
-def get_broker_login_url():
+def get_broker_login_url(
+    authorization: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    user: Optional[User] = None
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+        if token:
+            try:
+                token_user = decode_access_token(token)
+                user = db.query(User).filter(User.UserID == token_user.user_id).first()
+            except HTTPException:
+                user = None
+
     try:
-        kite = get_kite_instance()
+        api_key, _, _ = resolve_user_kite_credentials(user)
+        kite = get_kite_instance(api_key=api_key)
         return {"login_url": kite.login_url()}
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
@@ -51,23 +164,16 @@ def set_broker_token(
     current_user: TokenUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if not settings.KITE_API_SECRET:
+    user = _get_user(current_user.user_id, db)
+    api_key, api_secret, _ = resolve_user_kite_credentials(user)
+    if not api_secret:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="KITE_API_SECRET not configured")
 
     try:
-        kite = get_kite_instance()
-        req_token = token_data.request_token.strip()
-        if "request_token=" in req_token:
-            qs = parse_qs(urlparse(req_token).query)
-            if "request_token" in qs:
-                req_token = qs["request_token"][0]
-
-        session_data = kite.generate_session(req_token, api_secret=settings.KITE_API_SECRET)
+        kite = get_kite_instance(api_key=api_key)
+        req_token = extract_request_token(token_data.request_token)
+        session_data = kite.generate_session(req_token, api_secret=api_secret)
         access_token = session_data["access_token"]
-
-        user = db.query(User).filter(User.UserID == current_user.user_id).first()
-        if not user:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
         user.KiteAccessTokenEncrypted = encrypt_secret(access_token)
         db.commit()
@@ -75,6 +181,8 @@ def set_broker_token(
         return {"message": "Kite session created successfully"}
     except HTTPException:
         raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -93,12 +201,14 @@ def get_funds(
     current_user: TokenUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    access_token = _get_user_kite_token(current_user.user_id, db)
+    user = _get_user(current_user.user_id, db)
+    access_token = decrypt_secret(user.KiteAccessTokenEncrypted) if user.KiteAccessTokenEncrypted else None
     if not access_token:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Broker not connected")
 
     try:
-        kite = get_kite_instance(access_token=access_token)
+        api_key, _, _ = resolve_user_kite_credentials(user)
+        kite = get_kite_instance(access_token=access_token, api_key=api_key)
         margins = kite.margins()
         equity = margins.get("equity", {})
         return {
@@ -115,12 +225,14 @@ def place_order(
     current_user: TokenUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    access_token = _get_user_kite_token(current_user.user_id, db)
+    user = _get_user(current_user.user_id, db)
+    access_token = decrypt_secret(user.KiteAccessTokenEncrypted) if user.KiteAccessTokenEncrypted else None
     if not access_token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Broker not connected")
 
     try:
-        kite = get_kite_instance(access_token=access_token)
+        api_key, _, _ = resolve_user_kite_credentials(user)
+        kite = get_kite_instance(access_token=access_token, api_key=api_key)
         kite_variety = kite.VARIETY_AMO if order_data.variety.lower() == "amo" else kite.VARIETY_REGULAR
         order_params = {
             "variety": kite_variety,
@@ -146,15 +258,32 @@ def get_orders(
     current_user: TokenUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    access_token = _get_user_kite_token(current_user.user_id, db)
+    user = _get_user(current_user.user_id, db)
+    access_token = decrypt_secret(user.KiteAccessTokenEncrypted) if user.KiteAccessTokenEncrypted else None
     if not access_token:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Broker not connected")
 
     try:
-        kite = get_kite_instance(access_token=access_token)
+        api_key, _, _ = resolve_user_kite_credentials(user)
+        kite = get_kite_instance(access_token=access_token, api_key=api_key)
         return kite.orders()
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Failed to fetch orders: {exc}")
+
+
+@app.post("/broker/auto-trade/run")
+def trigger_auto_trade_run(
+    req: ScheduledScanRequest = Body(default_factory=ScheduledScanRequest),
+    admin_user: TokenUser = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    logger.info(f"Manual scheduled-scan triggered by admin={admin_user.username}")
+    return run_scheduled_scan(
+        db=db,
+        tickers_override=req.tickers,
+        quantity=req.quantity,
+        user_id=req.user_id,
+    )
 
 
 @app.get("/kite/callback")

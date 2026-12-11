@@ -22,6 +22,11 @@ class Settings:
     ALLOW_SEED: bool = os.getenv("ALLOW_SEED", "false").lower() == "true"
     SEED_SECRET: str = os.getenv("SEED_SECRET", "")
 
+    # Admin Auto-Bootstrap (idempotent auth_service startup)
+    BOOTSTRAP_ADMIN_USERNAME: str = os.getenv("BOOTSTRAP_ADMIN_USERNAME", "").strip()
+    BOOTSTRAP_ADMIN_EMAIL: str = os.getenv("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
+    BOOTSTRAP_ADMIN_PASSWORD: str = os.getenv("BOOTSTRAP_ADMIN_PASSWORD", "")
+
     # Database
     SQLSERVER_ODBC_STR: str = os.getenv("SQLSERVER_ODBC_STR", "")
     RAW_DATABASE_URL: str = os.getenv("DATABASE_URL", "")
@@ -40,12 +45,22 @@ class Settings:
     AI_ASSISTANT_URL: str = os.getenv("AI_ASSISTANT_URL", "http://127.0.0.1:8006").rstrip("/")
     FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://127.0.0.1:8501").rstrip("/")
 
-    # Rate Limiting
+    # Rate Limiting & CORS
     AUTH_RATE_LIMIT_PER_MINUTE: int = int(os.getenv("AUTH_RATE_LIMIT_PER_MINUTE", "15"))
+    BACKTEST_RATE_LIMIT_PER_MINUTE: int = int(os.getenv("BACKTEST_RATE_LIMIT_PER_MINUTE", "10"))
+    AI_RATE_LIMIT_PER_MINUTE: int = int(os.getenv("AI_RATE_LIMIT_PER_MINUTE", "10"))
+    ALLOWED_ORIGINS: str = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173")
 
-    # Zerodha Kite
+    # AIOps / Observability
+    PROMETHEUS_URL: str = os.getenv("PROMETHEUS_URL", "http://127.0.0.1:9090").rstrip("/")
+    CLOUDWATCH_LOG_GROUP: str = os.getenv("CLOUDWATCH_LOG_GROUP", "/tradeone/prod")
+
+    # Zerodha Kite & Auto-Trader Scheduler
     KITE_API_KEY: str = os.getenv("KITE_API_KEY", "")
     KITE_API_SECRET: str = os.getenv("KITE_API_SECRET", "")
+    AUTO_TRADE_WATCHLIST: str = os.getenv("AUTO_TRADE_WATCHLIST", "RELIANCE,TCS,INFY")
+    AUTO_TRADE_DEFAULT_QTY: int = int(os.getenv("AUTO_TRADE_DEFAULT_QTY", "1"))
+    ENABLE_AUTO_TRADE_SCHEDULER: bool = os.getenv("ENABLE_AUTO_TRADE_SCHEDULER", "true").lower() == "true"
 
     @property
     def database_url(self) -> str:
