@@ -27,3 +27,8 @@ __pycache__/
 *.log
 data/
 data_cache/
+
+# Frontend React / Node
+node_modules/
+frontend-react/node_modules/
+frontend-react/dist/

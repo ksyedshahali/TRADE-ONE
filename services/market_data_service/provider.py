@@ -30,13 +30,21 @@ MARKET_SUFFIXES = {
     "INDIA (NSE)": ".NS",
     "BSE": ".BO",
     "INDIA (BSE)": ".BO",
+    "US": "",
+    "USA": "",
+    "US (NASDAQ/NYSE)": "",
 }
 
 
 def _normalize_market(market: str) -> tuple[str, str]:
     key = (market or "NSE").strip().upper()
     suffix = MARKET_SUFFIXES.get(key, ".NS")
-    code = "BSE" if suffix == ".BO" else "NSE"
+    if suffix == "":
+        code = "US"
+    elif suffix == ".BO":
+        code = "BSE"
+    else:
+        code = "NSE"
     return code, suffix
 
 

@@ -1,0 +1,18 @@
+{$TRADEONE_DOMAIN::80} {
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+    }
+    handle /api/* {
+        reverse_proxy gateway:8000
+    }
+    handle /kite/callback* {
+        reverse_proxy gateway:8000
+    }
+    handle {
+        root * /srv/frontend
+        try_files {path} /index.html
+        file_server
+    }
+}
