@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Index, Text
+from sqlalchemy import Boolean, Column, Integer, String, Float, DateTime, ForeignKey, Index, Text
 from sqlalchemy.orm import relationship
 from shared.database import Base
 
@@ -21,6 +21,10 @@ class User(Base):
     Role = Column(String(20), default="user", nullable=False)
     # Encrypted at rest using Fernet (never plaintext)
     KiteAccessTokenEncrypted = Column(String(512), nullable=True)
+    KiteApiKeyEncrypted = Column(String(512), nullable=True)
+    KiteApiSecretEncrypted = Column(String(512), nullable=True)
+    AutoTradeEnabled = Column(Boolean, default=False, nullable=True)
+    AutoTradeMode = Column(String(20), default="PAPER", nullable=True)
     CreatedAt = Column(DateTime, default=_utcnow, nullable=False)
 
     strategies = relationship(

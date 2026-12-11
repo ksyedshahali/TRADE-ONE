@@ -5,19 +5,21 @@ from typing import Optional
 import httpx
 import pandas as pd
 from fastapi import FastAPI, HTTPException
+from prometheus_client import Counter
 
 from shared.config import get_settings
 from shared.observability import attach_observability, setup_logging
 from services.engine_service.backtester import run_backtest
 from services.engine_service.custom_strategy import (
     apply_portfolio_allocation,
+    evaluate_latest_custom_signals,
     prepare_custom_features,
     rules_use_listing_month,
     run_custom_strategy_backtest,
     validate_custom_rules,
 )
 from services.engine_service.indicators import add_sma
-from services.engine_service.schemas import BacktestRequest, ScanRequest
+from services.engine_service.schemas import BacktestRequest, ScanRequest, SignalEvaluationRequest
 from services.engine_service.strategies import (
     add_listing_month_strategy_features,
     apply_sma_strategy,
@@ -28,6 +30,12 @@ settings = get_settings()
 
 app = FastAPI(title="Trade One - Quant Engine & Scanner Service", version="2.0.0")
 attach_observability(app, "engine-service")
+
+BACKTESTS_TOTAL = Counter(
+    "tradeone_backtests_total",
+    "Total backtests executed by strategy and market",
+    ["strategy", "market"],
+)
 
 INTRADAY_INTERVALS = {"5m", "15m", "30m", "1h"}
 
@@ -131,6 +139,7 @@ async def _process_backtest_ticker(client: httpx.AsyncClient, ticker: str, req: 
 
     results = None
     if not req.data_only:
+        BACKTESTS_TOTAL.labels(strategy=req.strategy_name, market=req.market).inc()
         if req.strategy_name == "Custom":
             results = run_custom_strategy_backtest(
                 df_sliced,
@@ -247,4 +256,108 @@ async def scan_stocks(req: ScanRequest):
         "window": req.window,
         "scanned": scanned,
         "buy_candidates": candidates,
+    }
+
+
+async def _evaluate_one_signal(client: httpx.AsyncClient, ticker: str, req: SignalEvaluationRequest) -> dict:
+    clean_ticker = ticker.strip().upper()
+    has_custom_rules = bool((req.buy_rule and req.buy_rule.strip()) or (req.sell_rule and req.sell_rule.strip()))
+    needs_listing_history = req.strategy_name == "Listing_Month" or rules_use_listing_month(req.buy_rule, req.sell_rule)
+
+    df = await _fetch_ticker_df(
+        client,
+        clean_ticker,
+        market=req.market,
+        interval="1d",
+        from_listing=needs_listing_history,
+    )
+    if df.empty:
+        return {
+            "ticker": clean_ticker,
+            "data_found": False,
+            "close": None,
+            "limit_price": None,
+            "buy_signal": False,
+            "sell_signal": False,
+            "reason": "No market data found",
+        }
+
+    close_p = round(float(df["Close"].iloc[-1]), 2)
+    pos = req.open_positions.get(clean_ticker)
+    entry_price = pos.entry_price if pos else None
+    entry_date = pos.entry_date if pos else None
+
+    if has_custom_rules:
+        res = evaluate_latest_custom_signals(
+            df_full=df,
+            buy_rule=req.buy_rule,
+            sell_rule=req.sell_rule,
+            entry_price=entry_price,
+            entry_date=entry_date,
+        )
+        return {
+            "ticker": clean_ticker,
+            "data_found": True,
+            "close": close_p,
+            "limit_price": res["limit_price"],
+            "buy_signal": res["buy_signal"],
+            "sell_signal": res["sell_signal"],
+            "reason": res["reason"],
+        }
+
+    if req.strategy_name == "Listing_Month":
+        df_feat = add_listing_month_strategy_features(df)
+        curr = df_feat.iloc[-1]
+        lm_high = curr.get("Listing_Month_High")
+        sma_9 = curr.get("SMA_9")
+        buy_sig = bool(pd.notna(lm_high) and float(curr["Close"]) > float(lm_high))
+        limit_price = round(float(lm_high) * 1.05, 2) if pd.notna(lm_high) else close_p
+        sell_sig = False
+        if entry_price and entry_price > 0 and float(curr["High"]) >= entry_price * 1.5:
+            sell_sig = True
+        elif pd.notna(sma_9) and float(curr["Close"]) < float(sma_9):
+            sell_sig = True
+        return {
+            "ticker": clean_ticker,
+            "data_found": True,
+            "close": close_p,
+            "limit_price": limit_price,
+            "buy_signal": buy_sig,
+            "sell_signal": sell_sig,
+            "reason": "Listing_Month preset evaluation",
+        }
+
+    # Default preset: SMA_9
+    df_sma = apply_sma_strategy(add_sma(df, window=9), sma_col="SMA_9")
+    sig = str(df_sma["Signal"].iloc[-1]) if "Signal" in df_sma.columns else "HOLD"
+    return {
+        "ticker": clean_ticker,
+        "data_found": True,
+        "close": close_p,
+        "limit_price": close_p,
+        "buy_signal": sig == "BUY",
+        "sell_signal": sig == "SELL",
+        "reason": f"SMA_9 signal={sig}",
+    }
+
+
+@app.post("/engine/evaluate-signals")
+async def evaluate_signals(req: SignalEvaluationRequest):
+    if (req.buy_rule and req.buy_rule.strip()) or (req.sell_rule and req.sell_rule.strip()):
+        try:
+            from services.engine_service.custom_strategy import parse_rule_expression
+
+            if req.buy_rule and req.buy_rule.strip():
+                parse_rule_expression(req.buy_rule, "buy")
+            if req.sell_rule and req.sell_rule.strip():
+                parse_rule_expression(req.sell_rule, "sell")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    async with httpx.AsyncClient() as client:
+        items = await asyncio.gather(*[_evaluate_one_signal(client, t, req) for t in req.tickers])
+
+    return {
+        "strategy_name": req.strategy_name,
+        "items": items,
     }

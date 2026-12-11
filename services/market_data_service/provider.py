@@ -6,12 +6,19 @@ import time
 from typing import Optional
 
 import pandas as pd
+from prometheus_client import Counter
 
 from shared.config import get_settings
 from shared.observability import setup_logging
 
 logger = setup_logging("market-data-service")
 settings = get_settings()
+
+MARKET_CACHE_REQUESTS_TOTAL = Counter(
+    "tradeone_market_cache_requests_total",
+    "Market data cache lookups by result and tier",
+    ["result", "tier"],
+)
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data")
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -164,6 +171,7 @@ def get_historical_data(
                     df_redis = pd.read_csv(io.StringIO(cached_csv), index_col="DATE", parse_dates=True)
                     if not is_intraday:
                         df_redis.index = df_redis.index.date
+                    MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="redis").inc()
                     return _slice_range(df_redis, None if from_listing else start_date, end_date, is_intraday)
             except Exception as exc:
                 logger.warning(f"Redis read failed for {ticker}: {exc}")
@@ -177,10 +185,12 @@ def get_historical_data(
                 interval=interval,
                 from_listing=from_listing,
             )
+            MARKET_CACHE_REQUESTS_TOTAL.labels(result="miss", tier="upstream").inc()
             if not df.empty:
                 _write_redis(redis_client, redis_key, df)
                 return _slice_range(df, None if from_listing else start_date, end_date, is_intraday)
         except Exception as exc:
+            MARKET_CACHE_REQUESTS_TOTAL.labels(result="miss", tier="upstream").inc()
             logger.error(f"yfinance fetch failed for {ticker} ({market_code}, {interval}): {exc}")
         return pd.DataFrame()
 
@@ -195,6 +205,7 @@ def get_historical_data(
                 df_redis = pd.read_csv(io.StringIO(cached_csv), index_col="DATE", parse_dates=True)
                 df_redis.index = df_redis.index.date
                 if start_date is None or df_redis.empty or df_redis.index[0] <= start_date:
+                    MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="redis").inc()
                     return _slice_range(df_redis, start_date, end_date, False)
         except Exception as exc:
             logger.warning(f"Redis read failed for {ticker}: {exc}")
@@ -212,6 +223,7 @@ def get_historical_data(
                 last_date = df_cached.index[-1]
                 if not needs_earlier and last_date >= end_date:
                     _write_redis(redis_client, redis_key, df_cached)
+                    MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="disk").inc()
                     return _slice_range(df_cached, start_date, end_date, False)
                 fetch_start = start_date if needs_earlier else (last_date + datetime.timedelta(days=1))
         except Exception as exc:
@@ -238,12 +250,15 @@ def get_historical_data(
         df_combined.index.name = "DATE"
         df_combined.to_csv(cache_path)
         _write_redis(redis_client, redis_key, df_combined)
+        MARKET_CACHE_REQUESTS_TOTAL.labels(result="miss", tier="upstream").inc()
         return _slice_range(df_combined, start_date, end_date, False)
 
     if not df_cached.empty:
         _write_redis(redis_client, redis_key, df_cached)
+        MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="disk").inc()
         return _slice_range(df_cached, start_date, end_date, False)
 
+    MARKET_CACHE_REQUESTS_TOTAL.labels(result="miss", tier="upstream").inc()
     return pd.DataFrame()
 
 

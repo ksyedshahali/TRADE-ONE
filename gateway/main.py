@@ -1,10 +1,12 @@
 import datetime
+import os
 import time
 from collections import defaultdict, deque
 from typing import Optional
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -15,29 +17,59 @@ from shared.security import TokenUser, get_current_user, require_admin
 logger = setup_logging("api-gateway")
 settings = get_settings()
 
+
+def _parse_allowed_origins() -> list[str]:
+    raw = os.getenv("ALLOWED_ORIGINS", settings.ALLOWED_ORIGINS)
+    origins = [o.strip() for o in raw.split(",") if o.strip() and o.strip() != "*"]
+    return origins or ["http://localhost:5173"]
+
+
 app = FastAPI(title="Trade One - API Gateway", version="2.0.0")
 attach_observability(app, "api-gateway")
 
-# Sliding-window rate limiter for auth endpoints (per client IP)
-_rate_buckets: dict[str, deque] = defaultdict(deque)
+# Sliding-window rate limiter buckets keyed by (route_group, client_ip)
+_rate_buckets: dict[tuple[str, str], deque] = defaultdict(deque)
+
+
+def _resolve_rate_limit(path: str) -> Optional[tuple[str, int, str]]:
+    if path in ("/api/auth/token", "/api/auth/register"):
+        return ("auth", settings.AUTH_RATE_LIMIT_PER_MINUTE, "Too many authentication requests. Please wait a minute.")
+    if path == "/api/engine/backtest":
+        return ("backtest", settings.BACKTEST_RATE_LIMIT_PER_MINUTE, "Too many backtest requests. Please wait a minute.")
+    if path.startswith("/api/ai/"):
+        return ("ai", settings.AI_RATE_LIMIT_PER_MINUTE, "Too many AI requests. Please wait a minute.")
+    return None
 
 
 @app.middleware("http")
 async def auth_rate_limit_middleware(request: Request, call_next):
-    if request.url.path in ("/api/auth/token", "/api/auth/register"):
-        client_ip = request.client.host if request.client else "unknown"
-        now = time.time()
-        window = 60.0
-        bucket = _rate_buckets[client_ip]
-        while bucket and now - bucket[0] > window:
-            bucket.popleft()
-        if len(bucket) >= settings.AUTH_RATE_LIMIT_PER_MINUTE:
-            return JSONResponse(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                content={"detail": "Too many authentication requests. Please wait a minute."},
-            )
-        bucket.append(now)
+    if request.method != "OPTIONS":
+        rule = _resolve_rate_limit(request.url.path)
+        if rule is not None:
+            group, limit, detail = rule
+            client_ip = request.client.host if request.client else "unknown"
+            now = time.time()
+            window = 60.0
+            bucket = _rate_buckets[(group, client_ip)]
+            while bucket and now - bucket[0] > window:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                return JSONResponse(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    content={"detail": detail},
+                )
+            bucket.append(now)
     return await call_next(request)
+
+
+# Register CORSMiddleware after the HTTP middleware so it wraps outermost (including 429/401/403 responses)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_parse_allowed_origins(),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Seed-Secret", "Accept"],
+)
 
 
 async def _proxy(request: Request, target_base_url: str, target_path: str) -> Response:
@@ -173,6 +205,14 @@ async def scan_and_execute(
     }
 
 
+@app.post("/api/orchestrator/run-scheduled-scan")
+async def run_scheduled_scan_admin(
+    request: Request,
+    admin_user: TokenUser = Depends(require_admin),
+):
+    return await _proxy(request, settings.BROKER_SERVICE_URL, "/broker/auto-trade/run")
+
+
 # --- Proxy Routes ---
 @app.api_route("/api/auth/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy_auth(path: str, request: Request):
@@ -231,7 +271,14 @@ async def proxy_trades_root(request: Request, current_user: TokenUser = Depends(
     return await _proxy(request, settings.LEDGER_SERVICE_URL, "/trades")
 
 
+@app.post("/api/ai/aiops/diagnose")
+async def proxy_aiops_diagnose(request: Request, admin_user: TokenUser = Depends(require_admin)):
+    return await _proxy(request, settings.AI_ASSISTANT_URL, "/aiops/diagnose")
+
+
 @app.api_route("/api/ai/{path:path}", methods=["GET", "POST"])
 async def proxy_ai_assistant(path: str, request: Request, current_user: TokenUser = Depends(get_current_user)):
+    if path.strip("/").startswith("aiops"):
+        require_admin(current_user)
     return await _proxy(request, settings.AI_ASSISTANT_URL, f"/{path}")
 

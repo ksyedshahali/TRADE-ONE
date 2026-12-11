@@ -234,9 +234,8 @@ def _compute_atr(df: pd.DataFrame, window: int) -> pd.Series:
     return tr.rolling(window=window).mean()
 
 
-def prepare_custom_features(df_full: pd.DataFrame, buy_rule: str, sell_rule: str) -> pd.DataFrame:
-    """Computes only the indicators referenced in the custom BUY/SELL rules on full history."""
-    buy_branches, sell_branches = validate_custom_rules(buy_rule, sell_rule)
+def _apply_required_indicators(df_full: pd.DataFrame, branches: list[RuleBranch]) -> pd.DataFrame:
+    """Computes only the technical indicators referenced by the parsed rule branches."""
     result = df_full.copy()
     if result.empty:
         return result
@@ -244,7 +243,7 @@ def prepare_custom_features(df_full: pd.DataFrame, buy_rule: str, sell_rule: str
     needed_cols: set[str] = set()
     needed_indicators: set[tuple[str, int]] = set()
 
-    for branch in buy_branches + sell_branches:
+    for branch in branches:
         for comp in branch.comparisons:
             for operand in (comp.left, comp.right):
                 if operand.col_name:
@@ -288,6 +287,84 @@ def prepare_custom_features(df_full: pd.DataFrame, buy_rule: str, sell_rule: str
             result[f"BB_LOWER_{window}"] = mid - 2.0 * std
 
     return result
+
+
+def prepare_custom_features(df_full: pd.DataFrame, buy_rule: str, sell_rule: str) -> pd.DataFrame:
+    """Computes only the indicators referenced in the custom BUY/SELL rules on full history."""
+    buy_branches, sell_branches = validate_custom_rules(buy_rule, sell_rule)
+    return _apply_required_indicators(df_full, buy_branches + sell_branches)
+
+
+def evaluate_latest_custom_signals(
+    df_full: pd.DataFrame,
+    buy_rule: Optional[str],
+    sell_rule: Optional[str],
+    entry_price: Optional[float] = None,
+    entry_date=None,
+) -> dict:
+    """Evaluate parsed custom BUY and SELL branches on the latest bar without eval()."""
+    buy_branches = parse_rule_expression(buy_rule, "buy") if (buy_rule and buy_rule.strip()) else []
+    sell_branches = parse_rule_expression(sell_rule, "sell") if (sell_rule and sell_rule.strip()) else []
+    if not buy_branches and not sell_branches:
+        raise ValueError("At least one of buy_rule or sell_rule must be provided.")
+
+    df = _apply_required_indicators(df_full, buy_branches + sell_branches)
+    if df.empty:
+        return {"buy_signal": False, "sell_signal": False, "limit_price": None, "reason": "No market data"}
+
+    curr_row = df.iloc[-1]
+    curr_date = df.index[-1]
+    prev_row = df.iloc[-2] if len(df) >= 2 else None
+    prev_date = df.index[-2] if len(df) >= 2 else None
+
+    close_p = float(curr_row["Close"])
+    high_p = float(curr_row["High"])
+
+    buy_signal = False
+    sell_signal = False
+    limit_price: Optional[float] = round(close_p, 2)
+    reasons: list[str] = []
+
+    for branch in buy_branches:
+        if all(_eval_comparison(c, curr_row, prev_row, None, None, curr_date, prev_date) for c in branch.comparisons):
+            buy_signal = True
+            if branch.limit_zone_pct is not None:
+                ref_price = (
+                    float(curr_row["Listing_Month_High"])
+                    if _branch_uses_listing_month(branch) and pd.notna(curr_row.get("Listing_Month_High"))
+                    else close_p
+                )
+                limit_price = round(ref_price * (1.0 + branch.limit_zone_pct / 100.0), 2)
+            reasons.append(f"BUY: {branch.raw}")
+            break
+
+    for branch in sell_branches:
+        if branch.lock_profit_pct is not None:
+            if entry_price is not None and entry_price > 0:
+                target_price = entry_price * (1.0 + branch.lock_profit_pct / 100.0)
+                hit_target = high_p >= target_price or close_p >= target_price
+                other_ok = all(
+                    _eval_comparison(c, curr_row, prev_row, entry_price, entry_date, curr_date, prev_date)
+                    for c in branch.comparisons
+                )
+                if hit_target and other_ok:
+                    sell_signal = True
+                    reasons.append(f"SELL: Lock Ticker on {branch.lock_profit_pct:g}% Profit")
+                    break
+        elif branch.comparisons and all(
+            _eval_comparison(c, curr_row, prev_row, entry_price, entry_date, curr_date, prev_date)
+            for c in branch.comparisons
+        ):
+            sell_signal = True
+            reasons.append(f"SELL: {branch.raw}")
+            break
+
+    return {
+        "buy_signal": buy_signal,
+        "sell_signal": sell_signal,
+        "limit_price": limit_price,
+        "reason": "; ".join(reasons) if reasons else "No signal",
+    }
 
 
 def _days_between(start_dt, end_dt) -> int:

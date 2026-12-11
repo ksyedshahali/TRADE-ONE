@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -6,7 +7,7 @@ from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
 from shared.config import get_settings
-from shared.database import check_db_connection, get_db, init_db
+from shared.database import SessionLocal, check_db_connection, get_db, init_db
 from shared.models import User
 from shared.observability import attach_observability, setup_logging
 from shared.security import (
@@ -17,15 +18,54 @@ from shared.security import (
     require_admin,
     verify_password,
 )
+from services.auth_service.create_admin import bootstrap_admin
 from services.auth_service.schemas import UserCreate
 
 logger = setup_logging("auth-service")
 settings = get_settings()
 
 
+def _auto_bootstrap_admin() -> None:
+    """Idempotently create an initial admin user from BOOTSTRAP_ADMIN_* env vars."""
+    username = (os.getenv("BOOTSTRAP_ADMIN_USERNAME") or "").strip()
+    password = os.getenv("BOOTSTRAP_ADMIN_PASSWORD") or ""
+    email = (os.getenv("BOOTSTRAP_ADMIN_EMAIL") or "").strip().lower() or None
+    if not username or not password:
+        return
+
+    override = app.dependency_overrides.get(get_db)
+    gen = override() if override is not None else None
+    db = next(gen) if gen is not None else SessionLocal()
+    try:
+        existing = db.query(User).filter(User.Username == username).first()
+        if existing is not None:
+            logger.info(f"Admin bootstrap skipped: user={existing.Username} already exists")
+            return
+        result = bootstrap_admin(
+            db=db,
+            username=username,
+            password=password,
+            email=email,
+            reset_password=False,
+        )
+        logger.info(f"Admin bootstrap {result.action}: user={result.username} uid={result.user_id}")
+    except ValueError as exc:
+        db.rollback()
+        logger.warning(f"Admin bootstrap skipped: {exc}")
+    finally:
+        if gen is not None:
+            try:
+                next(gen)
+            except StopIteration:
+                pass
+        else:
+            db.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    _auto_bootstrap_admin()
     logger.info("Auth & User Service started")
     yield
 

@@ -24,3 +24,17 @@ class ScanRequest(BaseModel):
     tickers: list[str] = Field(..., min_length=1)
     window: int = Field(default=9, ge=2, le=200)
     end_date: Optional[datetime.date] = None
+
+
+class OpenPositionInfo(BaseModel):
+    entry_price: float = Field(..., gt=0)
+    entry_date: Optional[str] = None
+
+
+class SignalEvaluationRequest(BaseModel):
+    tickers: list[str] = Field(..., min_length=1)
+    strategy_name: str = Field(default="SMA_9", max_length=120)
+    buy_rule: Optional[str] = Field(default=None, max_length=1000)
+    sell_rule: Optional[str] = Field(default=None, max_length=1000)
+    open_positions: dict[str, OpenPositionInfo] = Field(default_factory=dict)
+    market: str = "NSE"
