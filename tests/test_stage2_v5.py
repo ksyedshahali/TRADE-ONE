@@ -52,6 +52,7 @@ def test_prometheus_counters_engine_and_market_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(provider, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(provider, "_get_redis_client", lambda: None)
     monkeypatch.setattr(provider, "_fetch_from_nse", lambda t, f, e: _sample_ohlcv_df())
+    monkeypatch.setattr(provider, "_fetch_from_yfinance", lambda *a, **kw: pd.DataFrame())
 
     miss_before = provider.MARKET_CACHE_REQUESTS_TOTAL.labels(result="miss", tier="upstream")._value.get()
     disk_before = provider.MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="disk")._value.get()

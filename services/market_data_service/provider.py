@@ -293,7 +293,8 @@ def get_historical_data(
             if not df_cached.empty:
                 needs_earlier = start_date is not None and start_date < df_cached.index[0]
                 last_date = df_cached.index[-1]
-                if not needs_earlier and last_date >= effective_end:
+                cache_fresh = (time.time() - os.path.getmtime(cache_path)) < settings.MARKET_CACHE_TTL_SECONDS
+                if not needs_earlier and (last_date >= effective_end or cache_fresh):
                     _write_redis(redis_client, redis_key, df_cached)
                     MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="disk").inc()
                     return _slice_range(df_cached, start_date, end_date, False)
@@ -309,7 +310,8 @@ def get_historical_data(
 
     df_new = pd.DataFrame()
     if fetch_start <= effective_end:
-        span_days = (effective_end - fetch_start).days
+        requested_start = start_date if (start_date is not None and df_cached.empty) else fetch_start
+        span_days = (effective_end - requested_start).days
         if span_days > 365:
             # Multi-year uncached NSE lookups resolve cleanly via Yahoo Finance (.NS) in one call
             # instead of chunking decades synchronously via jugaad_data.
