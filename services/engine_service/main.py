@@ -12,6 +12,7 @@ from shared.observability import attach_observability, setup_logging
 from services.engine_service.backtester import run_backtest
 from services.engine_service.custom_strategy import (
     apply_portfolio_allocation,
+    evaluate_custom_strategy_state,
     evaluate_latest_custom_signals,
     prepare_custom_features,
     rules_use_listing_month,
@@ -304,31 +305,68 @@ async def scan_stocks(req: ScanRequest):
     }
 
 
-async def _evaluate_one_signal(client: httpx.AsyncClient, ticker: str, req: SignalEvaluationRequest) -> dict:
-    clean_ticker = ticker.strip().upper()
-    has_custom_rules = bool((req.buy_rule and req.buy_rule.strip()) or (req.sell_rule and req.sell_rule.strip()))
-    needs_listing_history = req.strategy_name == "Listing_Month" or rules_use_listing_month(req.buy_rule, req.sell_rule)
+def _normalize_signal_ticker(ticker: str, market: str) -> str:
+    clean = (ticker or "").strip().upper()
+    mkt = (market or "NSE").strip().upper()
+    if mkt == "NSE" and clean.endswith(".NS"):
+        return clean[:-3]
+    if mkt == "BSE" and clean.endswith(".BO"):
+        return clean[:-3]
+    return clean
 
-    df = await _fetch_ticker_df(
-        client,
-        clean_ticker,
-        market=req.market,
-        interval="1d",
-        from_listing=needs_listing_history,
-    )
+
+def _normalize_rule_text(rule: Optional[str]) -> str:
+    txt = (rule or "").strip()
+    return "" if txt.lower() == "default" else txt
+
+
+def _failed_signal_item(ticker: str, err_msg: str) -> dict:
+    return {
+        "ticker": ticker,
+        "data_found": False,
+        "close": None,
+        "limit_price": None,
+        "signal_date": None,
+        "buy_signal": False,
+        "sell_signal": False,
+        "entry_met": False,
+        "exit_met": False,
+        "is_fresh_entry": False,
+        "still_holding": False,
+        "entry_trigger_date": None,
+        "position_status": "Data Lookup Failed",
+        "preview_status": "Data Lookup Failed",
+        "buy_reason": "",
+        "sell_reason": "",
+        "signal_reason": err_msg,
+        "reason": err_msg,
+        "error": err_msg,
+    }
+
+
+async def _evaluate_one_signal(client: httpx.AsyncClient, ticker: str, req: SignalEvaluationRequest) -> dict:
+    clean_ticker = _normalize_signal_ticker(ticker, req.market)
+    buy_rule_txt = _normalize_rule_text(req.buy_rule)
+    sell_rule_txt = _normalize_rule_text(req.sell_rule)
+    has_custom_rules = bool(buy_rule_txt or sell_rule_txt)
+    needs_listing_history = req.strategy_name == "Listing_Month" or rules_use_listing_month(buy_rule_txt, sell_rule_txt)
+    fetch_start = None if needs_listing_history else (datetime.date.today() - datetime.timedelta(days=1500))
+
+    try:
+        df = await _fetch_ticker_df(
+            client,
+            clean_ticker,
+            start_date=fetch_start,
+            market=req.market,
+            interval="1d",
+            from_listing=needs_listing_history,
+        )
+    except Exception as exc:
+        logger.warning(f"Signal data fetch failed ticker={clean_ticker} market={req.market}: {exc}")
+        return _failed_signal_item(clean_ticker, f"Market data lookup failed for '{clean_ticker}' ({req.market}): {exc}")
+
     if df.empty:
-        return {
-            "ticker": clean_ticker,
-            "data_found": False,
-            "close": None,
-            "limit_price": None,
-            "signal_date": None,
-            "buy_signal": False,
-            "sell_signal": False,
-            "buy_reason": "",
-            "sell_reason": "",
-            "reason": "No market data found",
-        }
+        return _failed_signal_item(clean_ticker, f"No market data found for '{clean_ticker}' ({req.market})")
 
     close_p = round(float(df["Close"].iloc[-1]), 2)
     last_idx = df.index[-1]
@@ -337,83 +375,267 @@ async def _evaluate_one_signal(client: httpx.AsyncClient, ticker: str, req: Sign
     entry_price = pos.entry_price if pos else None
     entry_date = pos.entry_date if pos else None
 
-    if has_custom_rules:
-        res = evaluate_latest_custom_signals(
-            df_full=df,
-            buy_rule=req.buy_rule,
-            sell_rule=req.sell_rule,
-            entry_price=entry_price,
-            entry_date=entry_date,
-        )
-        return {
-            "ticker": clean_ticker,
-            "data_found": True,
-            "close": close_p,
-            "limit_price": res["limit_price"],
-            "signal_date": res.get("signal_date") or signal_date,
-            "buy_signal": res["buy_signal"],
-            "sell_signal": res["sell_signal"],
-            "buy_reason": res.get("buy_reason", ""),
-            "sell_reason": res.get("sell_reason", ""),
-            "reason": res["reason"],
-        }
+    try:
+        if has_custom_rules:
+            res = evaluate_custom_strategy_state(
+                df_full=df,
+                buy_rule=buy_rule_txt,
+                sell_rule=sell_rule_txt,
+                entry_price=entry_price,
+                entry_date=entry_date,
+            )
+            return {
+                "ticker": clean_ticker,
+                "data_found": True,
+                "close": close_p,
+                "limit_price": res["limit_price"],
+                "signal_date": res.get("signal_date") or signal_date,
+                "buy_signal": bool(res["buy_signal"]),
+                "sell_signal": bool(res["sell_signal"]),
+                "entry_met": bool(res["entry_met"]),
+                "exit_met": bool(res["exit_met"]),
+                "is_fresh_entry": bool(res.get("is_fresh_entry")),
+                "still_holding": bool(res.get("still_holding")),
+                "entry_trigger_date": res.get("entry_trigger_date"),
+                "position_status": res.get("position_status", "Watching"),
+                "preview_status": res.get("position_status", "Watching"),
+                "buy_reason": res.get("buy_reason", ""),
+                "sell_reason": res.get("sell_reason", ""),
+                "signal_reason": res.get("signal_reason", res["reason"]),
+                "reason": res["reason"],
+                "error": None,
+            }
 
-    if req.strategy_name == "Listing_Month":
-        df_feat = add_listing_month_strategy_features(df)
-        curr = df_feat.iloc[-1]
-        lm_high = curr.get("Listing_Month_High")
-        sma_9 = curr.get("SMA_9")
-        buy_sig = bool(pd.notna(lm_high) and float(curr["Close"]) > float(lm_high))
-        limit_price = round(float(lm_high) * 1.05, 2) if pd.notna(lm_high) else close_p
-        sell_sig = False
-        sell_reason = ""
-        if entry_price and entry_price > 0 and float(curr["High"]) >= entry_price * 1.5:
-            sell_sig = True
-            sell_reason = "Lock Ticker on 50% Profit"
-        elif pd.notna(sma_9) and float(curr["Close"]) < float(sma_9):
-            sell_sig = True
-            sell_reason = "Close Is Less Than (<) SMA(9)"
-        buy_reason = "Close Is Greater Than (>) Listing Month High" if buy_sig else ""
+        if req.strategy_name == "Listing_Month":
+            df_feat = add_listing_month_strategy_features(df)
+            bt = run_backtest(df_feat, ticker=clean_ticker, strategy_name="Listing_Month")
+            trades = bt.get("trades", [])
+            last_trade = trades[-1] if trades else None
+            curr = df_feat.iloc[-1]
+            lm_high = curr.get("Listing_Month_High")
+            limit_price = round(float(lm_high) * 1.05, 2) if pd.notna(lm_high) else close_p
+
+            # Check explicit open position exit first, then backtest latest exit, then Still Holding / fresh arm
+            if entry_price and entry_price > 0 and float(curr["High"]) >= entry_price * 1.5:
+                sell_reason = "Lock Ticker on 50% Profit"
+                return {
+                    "ticker": clean_ticker,
+                    "data_found": True,
+                    "close": close_p,
+                    "limit_price": close_p,
+                    "signal_date": signal_date,
+                    "buy_signal": False,
+                    "sell_signal": True,
+                    "entry_met": False,
+                    "exit_met": True,
+                    "is_fresh_entry": False,
+                    "still_holding": False,
+                    "entry_trigger_date": entry_date,
+                    "position_status": "SELL Ready",
+                    "preview_status": "SELL Ready",
+                    "buy_reason": "",
+                    "sell_reason": sell_reason,
+                    "signal_reason": sell_reason,
+                    "reason": f"SELL: {sell_reason}",
+                    "error": None,
+                }
+
+            if last_trade and last_trade.get("Exit Date") == signal_date:
+                sell_reason = str(last_trade.get("Status") or "Listing Month Exit")
+                return {
+                    "ticker": clean_ticker,
+                    "data_found": True,
+                    "close": close_p,
+                    "limit_price": close_p,
+                    "signal_date": signal_date,
+                    "buy_signal": False,
+                    "sell_signal": True,
+                    "entry_met": False,
+                    "exit_met": True,
+                    "is_fresh_entry": False,
+                    "still_holding": False,
+                    "entry_trigger_date": last_trade.get("Entry Date"),
+                    "position_status": "SELL Ready",
+                    "preview_status": "SELL Ready",
+                    "buy_reason": "",
+                    "sell_reason": sell_reason,
+                    "signal_reason": sell_reason,
+                    "reason": f"SELL: {sell_reason}",
+                    "error": None,
+                }
+
+            if last_trade and last_trade.get("Status") == "Still Holding":
+                entry_dt = str(last_trade.get("Entry Date") or signal_date)
+                is_fresh = entry_dt == signal_date
+                pos_status = "BUY Ready (Fresh)" if is_fresh else f"BUY Ready (Holding since {entry_dt})"
+                sig_reason = (
+                    "Close Is Greater Than (>) Listing Month High"
+                    if is_fresh
+                    else f"Listing Month Breakout — Still Holding since {entry_dt}"
+                )
+                return {
+                    "ticker": clean_ticker,
+                    "data_found": True,
+                    "close": close_p,
+                    "limit_price": limit_price if is_fresh else close_p,
+                    "signal_date": signal_date,
+                    "buy_signal": True,
+                    "sell_signal": False,
+                    "entry_met": True,
+                    "exit_met": False,
+                    "is_fresh_entry": is_fresh,
+                    "still_holding": not is_fresh,
+                    "entry_trigger_date": entry_dt,
+                    "position_status": pos_status,
+                    "preview_status": pos_status,
+                    "buy_reason": sig_reason,
+                    "sell_reason": "",
+                    "signal_reason": sig_reason,
+                    "reason": f"BUY: {sig_reason}",
+                    "error": None,
+                }
+
+            if pd.notna(lm_high) and float(curr["Close"]) > float(lm_high):
+                sig_reason = "Close Is Greater Than (>) Listing Month High"
+                return {
+                    "ticker": clean_ticker,
+                    "data_found": True,
+                    "close": close_p,
+                    "limit_price": limit_price,
+                    "signal_date": signal_date,
+                    "buy_signal": True,
+                    "sell_signal": False,
+                    "entry_met": True,
+                    "exit_met": False,
+                    "is_fresh_entry": True,
+                    "still_holding": False,
+                    "entry_trigger_date": signal_date,
+                    "position_status": "BUY Ready (Fresh)",
+                    "preview_status": "BUY Ready (Fresh)",
+                    "buy_reason": sig_reason,
+                    "sell_reason": "",
+                    "signal_reason": sig_reason,
+                    "reason": f"BUY: {sig_reason}",
+                    "error": None,
+                }
+
+            return {
+                "ticker": clean_ticker,
+                "data_found": True,
+                "close": close_p,
+                "limit_price": limit_price,
+                "signal_date": signal_date,
+                "buy_signal": False,
+                "sell_signal": False,
+                "entry_met": False,
+                "exit_met": False,
+                "is_fresh_entry": False,
+                "still_holding": False,
+                "entry_trigger_date": None,
+                "position_status": "Watching",
+                "preview_status": "Watching",
+                "buy_reason": "",
+                "sell_reason": "",
+                "signal_reason": "No active signal",
+                "reason": "Listing_Month preset evaluation",
+                "error": None,
+            }
+
+        # Default preset: SMA_9 (synced with backtester Still Holding state)
+        df_sma = apply_sma_strategy(add_sma(df, window=9), sma_col="SMA_9")
+        bt = run_backtest(df_sma, ticker=clean_ticker, strategy_name="SMA_9")
+        trades = bt.get("trades", [])
+        last_trade = trades[-1] if trades else None
+        sig = str(df_sma["Signal"].iloc[-1]) if "Signal" in df_sma.columns else "HOLD"
+
+        if last_trade and last_trade.get("Status") == "Still Holding":
+            entry_dt = str(last_trade.get("Entry Date") or signal_date)
+            is_fresh = entry_dt == signal_date
+            pos_status = "BUY Ready (Fresh)" if is_fresh else f"BUY Ready (Holding since {entry_dt})"
+            sig_reason = "Close > SMA(9)" if is_fresh else f"Close > SMA(9) — Still Holding since {entry_dt}"
+            return {
+                "ticker": clean_ticker,
+                "data_found": True,
+                "close": close_p,
+                "limit_price": close_p,
+                "signal_date": signal_date,
+                "buy_signal": True,
+                "sell_signal": False,
+                "entry_met": True,
+                "exit_met": False,
+                "is_fresh_entry": is_fresh,
+                "still_holding": not is_fresh,
+                "entry_trigger_date": entry_dt,
+                "position_status": pos_status,
+                "preview_status": pos_status,
+                "buy_reason": sig_reason,
+                "sell_reason": "",
+                "signal_reason": sig_reason,
+                "reason": f"SMA_9 signal={sig}",
+                "error": None,
+            }
+
+        if sig == "SELL" or (last_trade and last_trade.get("Exit Date") == signal_date):
+            return {
+                "ticker": clean_ticker,
+                "data_found": True,
+                "close": close_p,
+                "limit_price": close_p,
+                "signal_date": signal_date,
+                "buy_signal": False,
+                "sell_signal": True,
+                "entry_met": False,
+                "exit_met": True,
+                "is_fresh_entry": False,
+                "still_holding": False,
+                "entry_trigger_date": last_trade.get("Entry Date") if last_trade else None,
+                "position_status": "SELL Ready",
+                "preview_status": "SELL Ready",
+                "buy_reason": "",
+                "sell_reason": "Close < SMA(9)",
+                "signal_reason": "Close < SMA(9)",
+                "reason": f"SMA_9 signal={sig}",
+                "error": None,
+            }
+
         return {
             "ticker": clean_ticker,
             "data_found": True,
             "close": close_p,
-            "limit_price": limit_price,
+            "limit_price": close_p,
             "signal_date": signal_date,
-            "buy_signal": buy_sig,
-            "sell_signal": sell_sig,
-            "buy_reason": buy_reason,
-            "sell_reason": sell_reason,
-            "reason": "Listing_Month preset evaluation",
+            "buy_signal": False,
+            "sell_signal": False,
+            "entry_met": False,
+            "exit_met": False,
+            "is_fresh_entry": False,
+            "still_holding": False,
+            "entry_trigger_date": None,
+            "position_status": "Watching",
+            "preview_status": "Watching",
+            "buy_reason": "",
+            "sell_reason": "",
+            "signal_reason": "No active signal",
+            "reason": f"SMA_9 signal={sig}",
+            "error": None,
         }
-
-    # Default preset: SMA_9
-    df_sma = apply_sma_strategy(add_sma(df, window=9), sma_col="SMA_9")
-    sig = str(df_sma["Signal"].iloc[-1]) if "Signal" in df_sma.columns else "HOLD"
-    return {
-        "ticker": clean_ticker,
-        "data_found": True,
-        "close": close_p,
-        "limit_price": close_p,
-        "signal_date": signal_date,
-        "buy_signal": sig == "BUY",
-        "sell_signal": sig == "SELL",
-        "buy_reason": "Close > SMA(9)" if sig == "BUY" else "",
-        "sell_reason": "Close < SMA(9)" if sig == "SELL" else "",
-        "reason": f"SMA_9 signal={sig}",
-    }
+    except Exception as exc:
+        logger.warning(f"Signal evaluation failed ticker={clean_ticker} strategy={req.strategy_name}: {exc}")
+        return _failed_signal_item(clean_ticker, f"Rule evaluation failed for '{clean_ticker}': {exc}")
 
 
 @app.post("/engine/evaluate-signals")
 async def evaluate_signals(req: SignalEvaluationRequest):
-    if (req.buy_rule and req.buy_rule.strip()) or (req.sell_rule and req.sell_rule.strip()):
+    buy_rule_txt = _normalize_rule_text(req.buy_rule)
+    sell_rule_txt = _normalize_rule_text(req.sell_rule)
+    if buy_rule_txt or sell_rule_txt:
         try:
             from services.engine_service.custom_strategy import parse_rule_expression
 
-            if req.buy_rule and req.buy_rule.strip():
-                parse_rule_expression(req.buy_rule, "buy")
-            if req.sell_rule and req.sell_rule.strip():
-                parse_rule_expression(req.sell_rule, "sell")
+            if buy_rule_txt:
+                parse_rule_expression(buy_rule_txt, "buy")
+            if sell_rule_txt:
+                parse_rule_expression(sell_rule_txt, "sell")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

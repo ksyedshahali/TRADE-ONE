@@ -143,16 +143,35 @@ def test_per_user_encrypted_kite_config_and_fallback(isolated_stage1_db, monkeyp
     try:
         client = TestClient(broker_main.app)
 
-        # User B has no personal keys -> falls back to global env KITE_API_KEY
+        # User B has no personal keys -> falls back to global env KITE_API_KEY, OFF by default
         cfg_b = client.get("/broker/config", headers={"Authorization": f"Bearer {tok_b}"})
         assert cfg_b.status_code == 200
         assert cfg_b.json()["key_configured"] is False
         assert cfg_b.json()["using_global_fallback"] is True
         assert cfg_b.json()["auto_trade_enabled"] is False
         assert cfg_b.json()["auto_trade_mode"] == "PAPER"
+        assert cfg_b.json()["live_eligible"] is False
 
-        # User A saves personal encrypted Kite API key/secret + LIVE auto-trade
-        put_a = client.put(
+        # Tier 2B fail-closed: User B cannot enable LIVE with global fallback / no personal keys
+        bad_live_b = client.put(
+            "/broker/config",
+            headers={"Authorization": f"Bearer {tok_b}"},
+            json={"auto_trade_enabled": True, "auto_trade_mode": "LIVE"},
+        )
+        assert bad_live_b.status_code == 400
+
+        # Tier 2A opt-in: User B CAN toggle PAPER auto-trade without Kite keys
+        paper_b = client.put(
+            "/broker/config",
+            headers={"Authorization": f"Bearer {tok_b}"},
+            json={"auto_trade_enabled": True, "auto_trade_mode": "PAPER"},
+        )
+        assert paper_b.status_code == 200
+        assert paper_b.json()["auto_trade_enabled"] is True
+        assert paper_b.json()["auto_trade_mode"] == "PAPER"
+
+        # Tier 2B fail-closed: Saving personal keys WITHOUT an active daily Kite session cannot enable LIVE
+        no_sess_a = client.put(
             "/broker/config",
             headers={"Authorization": f"Bearer {tok_a}"},
             json={
@@ -162,10 +181,55 @@ def test_per_user_encrypted_kite_config_and_fallback(isolated_stage1_db, monkeyp
                 "auto_trade_mode": "LIVE",
             },
         )
+        assert no_sess_a.status_code == 400
+
+        # User A saves personal encrypted Kite API key/secret first (OFF by default)
+        put_a_keys = client.put(
+            "/broker/config",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={
+                "kite_api_key": "user_a_secret_key",
+                "kite_api_secret": "user_a_secret_val",
+            },
+        )
+        assert put_a_keys.status_code == 200
+        assert put_a_keys.json()["key_configured"] is True
+        assert put_a_keys.json()["secret_configured"] is True
+        assert put_a_keys.json()["live_eligible"] is False
+        assert put_a_keys.json()["auto_trade_enabled"] is False
+
+        # Still cannot enable LIVE without exchanging a daily request_token
+        still_locked_a = client.put(
+            "/broker/config",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"auto_trade_enabled": True, "auto_trade_mode": "LIVE"},
+        )
+        assert still_locked_a.status_code == 400
+
+        # Exchange request_token (mocked) -> User A unlocks LIVE auto-trade
+        class FakeKiteSession:
+            def generate_session(self, req_token, api_secret=None):
+                assert req_token == "req_tok_123"
+                assert api_secret == "user_a_secret_val"
+                return {"access_token": "daily_access_tok_a"}
+
+        with monkeypatch.context() as m:
+            m.setattr(broker_main, "get_kite_instance", lambda **kw: FakeKiteSession())
+            put_a = client.put(
+                "/broker/config",
+                headers={"Authorization": f"Bearer {tok_a}"},
+                json={
+                    "request_token": "req_tok_123",
+                    "auto_trade_enabled": True,
+                    "auto_trade_mode": "LIVE",
+                },
+            )
         assert put_a.status_code == 200
         body_a = put_a.json()
         assert body_a["key_configured"] is True
         assert body_a["secret_configured"] is True
+        assert body_a["token_configured"] is True
+        assert body_a["live_eligible"] is True
         assert body_a["using_global_fallback"] is False
         assert body_a["auto_trade_enabled"] is True
         assert body_a["auto_trade_mode"] == "LIVE"
@@ -189,6 +253,19 @@ def test_per_user_encrypted_kite_config_and_fallback(isolated_stage1_db, monkeyp
             assert decrypt_secret(db_a.KiteApiSecretEncrypted) == "user_a_secret_val"
             k, s, fb = kite_client.resolve_user_kite_credentials(db_a)
             assert (k, s, fb) == ("user_a_secret_key", "user_a_secret_val", False)
+
+        # Clearing credentials resets LIVE & AutoTradeEnabled to fail-closed OFF / PAPER
+        cleared_a = client.put(
+            "/broker/config",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"clear_credentials": True},
+        )
+        assert cleared_a.status_code == 200
+        assert cleared_a.json()["key_configured"] is False
+        assert cleared_a.json()["token_configured"] is False
+        assert cleared_a.json()["live_eligible"] is False
+        assert cleared_a.json()["auto_trade_enabled"] is False
+        assert cleared_a.json()["auto_trade_mode"] == "PAPER"
     finally:
         broker_main.app.dependency_overrides.clear()
 
@@ -691,5 +768,170 @@ def test_listing_month_december_breakout_and_per_user_watchlist_isolation(isolat
             assert db_u1.LastWatchlistScanAt is not None
             assert "ANTP" in (db_u1.LastWatchlistScanJson or "")
             assert db_u2.LastWatchlistScanAt is None
+    finally:
+        broker_main.app.dependency_overrides.clear()
+
+
+def test_manual_scan_nse_resolution_persistence_and_explicit_error_propagation(isolated_stage1_db, monkeypatch):
+    _, TestSessionLocal = isolated_stage1_db
+    from shared.database import get_db
+    from shared.models import TradeLog, User
+    from shared.security import create_access_token, hash_password
+    import services.broker_service.main as broker_main
+    import services.broker_service.scheduler as broker_scheduler
+
+    with TestSessionLocal() as db:
+        u = User(
+            Username="dmart_trader",
+            Email="dmart@t.local",
+            PasswordHash=hash_password("Pass123!"),
+            Role="user",
+        )
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        uid = u.UserID
+
+    tok = create_access_token(uid, "dmart_trader", "user")
+
+    def override_get_db():
+        db = TestSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    monkeypatch.setattr(broker_main, "init_db", lambda: None)
+    monkeypatch.setattr(broker_main.settings, "ENABLE_AUTO_TRADE_SCHEDULER", False)
+    broker_main.app.dependency_overrides[get_db] = override_get_db
+
+    try:
+        client = TestClient(broker_main.app)
+
+        # 1. Default config for new user is OFF
+        cfg0 = client.get("/broker/config", headers={"Authorization": f"Bearer {tok}"})
+        assert cfg0.status_code == 200
+        assert cfg0.json()["auto_trade_enabled"] is False
+        assert cfg0.json()["auto_trade_mode"] == "PAPER"
+
+        # 2. Manual scan with DMART.NS normalizes to DMART for display while resolving market_ticker DMART.NS,
+        # and syncs Still Holding state into buy_candidates
+        def eval_ok(payload):
+            assert payload["market"] == "NSE"
+            assert payload["tickers"] == ["DMART", "TCS"]
+            return {
+                "strategy_name": payload["strategy_name"],
+                "items": [
+                    {
+                        "ticker": "DMART",
+                        "data_found": True,
+                        "close": 3845.5,
+                        "limit_price": 3845.5,
+                        "signal_date": "2026-12-11",
+                        "buy_signal": True,
+                        "sell_signal": False,
+                        "entry_met": True,
+                        "exit_met": False,
+                        "is_fresh_entry": False,
+                        "still_holding": True,
+                        "entry_trigger_date": "2026-11-27",
+                        "position_status": "BUY Ready (Holding since 2026-11-27)",
+                        "signal_reason": "SMA(9) Crosses Above SMA(50) — Still Holding since 2026-11-27",
+                        "reason": "BUY: SMA(9) Crosses Above SMA(50) — Still Holding since 2026-11-27",
+                        "error": None,
+                    },
+                    {
+                        "ticker": "TCS",
+                        "data_found": True,
+                        "close": 4120.0,
+                        "limit_price": 4120.0,
+                        "signal_date": "2026-12-11",
+                        "buy_signal": True,
+                        "sell_signal": False,
+                        "entry_met": True,
+                        "exit_met": False,
+                        "is_fresh_entry": True,
+                        "still_holding": False,
+                        "entry_trigger_date": "2026-12-11",
+                        "position_status": "BUY Ready (Fresh)",
+                        "buy_reason": "Close > SMA(9)",
+                        "signal_reason": "Close > SMA(9) (Triggered 2026-12-11)",
+                        "reason": "SMA_9 signal=BUY",
+                        "error": None,
+                    },
+                ],
+            }
+
+        monkeypatch.setattr(broker_scheduler, "_default_signal_evaluator", eval_ok)
+        scan_ok = client.post(
+            "/broker/scan-now",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"tickers": ["DMART.NS", "TCS"], "market": "NSE", "auto_execute": False},
+        )
+        assert scan_ok.status_code == 200
+        body_ok = scan_ok.json()
+        assert body_ok["auto_executed"] is False
+        assert body_ok["watchlist"] == ["DMART", "TCS"]
+        assert body_ok["errors"] == []
+        dmart_row = next(r for r in body_ok["evaluated"] if r["ticker"] == "DMART")
+        assert dmart_row["market_ticker"] == "DMART.NS"
+        assert dmart_row["signal_date"] == "2026-12-11"
+        assert dmart_row["close"] == 3845.5
+        assert dmart_row["entry_met"] is True
+        assert dmart_row["still_holding"] is True
+        assert dmart_row["entry_trigger_date"] == "2026-11-27"
+        assert dmart_row["exit_met"] is False
+        assert dmart_row["preview_status"] == "BUY AMO Ready (Holding since 2026-11-27)"
+        assert dmart_row["error"] is None
+
+        tcs_row = next(r for r in body_ok["evaluated"] if r["ticker"] == "TCS")
+        assert tcs_row["entry_met"] is True
+        assert tcs_row["preview_status"] == "BUY AMO Ready"
+        assert [c["ticker"] for c in body_ok["buy_candidates"]] == ["DMART", "TCS"]
+
+        # Tier 1 manual scan NEVER writes orders to TradeLog
+        with TestSessionLocal() as db:
+            assert db.query(TradeLog).filter(TradeLog.UserID == uid).count() == 0
+
+        # Persisted scan snapshot is returned on /broker/config for instant hydration
+        cfg1 = client.get("/broker/config", headers={"Authorization": f"Bearer {tok}"})
+        assert cfg1.status_code == 200
+        assert cfg1.json()["last_watchlist_scan"] is not None
+        assert len(cfg1.json()["last_watchlist_scan"]["evaluated"]) == 2
+
+        # 3. Evaluator failure on manual scan (auto_execute=False) is NEVER silently swallowed,
+        # and does NOT pollute executions with skipped failure noise
+        def eval_boom(payload):
+            raise RuntimeError("engine timeout for DMART.NS")
+
+        monkeypatch.setattr(broker_scheduler, "_default_signal_evaluator", eval_boom)
+        scan_err = client.post(
+            "/broker/scan-now",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"tickers": ["DMART"], "market": "NSE", "auto_execute": False},
+        )
+        assert scan_err.status_code == 200
+        body_err = scan_err.json()
+        assert body_err["auto_executed"] is False
+        assert body_err["executions"] == []
+        assert len(body_err["evaluated"]) == 1
+        assert body_err["evaluated"][0]["ticker"] == "DMART"
+        assert body_err["evaluated"][0]["data_found"] is False
+        assert body_err["evaluated"][0]["preview_status"] == "Data Lookup Failed"
+        assert "engine timeout for DMART.NS" in body_err["evaluated"][0]["error"]
+        assert len(body_err["errors"]) == 1
+
+        # 4. Evaluator failure when auto_execute=True includes real ticker in execution log
+        scan_exec_err = client.post(
+            "/broker/scan-now",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"tickers": ["DMART"], "market": "NSE", "auto_execute": True},
+        )
+        assert scan_exec_err.status_code == 200
+        exec_body = scan_exec_err.json()
+        assert exec_body["auto_executed"] is True
+        assert len(exec_body["executions"]) == 1
+        assert exec_body["executions"][0]["ticker"] == "DMART"
+        assert exec_body["executions"][0]["executed"] is False
     finally:
         broker_main.app.dependency_overrides.clear()

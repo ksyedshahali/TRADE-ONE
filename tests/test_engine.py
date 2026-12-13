@@ -298,3 +298,109 @@ def test_market_data_empty_nse_falls_back_to_yfinance(tmp_path, monkeypatch):
     )
     assert yf_called["count"] == 1
     assert not df.empty
+
+
+def test_market_data_uncached_multiyear_nse_resolves_dot_ns_and_engine_returns_errors(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import services.engine_service.main as engine_main
+    import services.market_data_service.provider as provider
+
+    monkeypatch.setattr(provider, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(provider, "_get_redis_client", lambda: None)
+
+    captured = {}
+
+    def fake_yfinance(ticker, from_date, to_date, suffix=".NS", interval="1d", from_listing=False):
+        captured["ticker"] = ticker
+        captured["suffix"] = suffix
+        return _make_df([3700.0 + i for i in range(15)], start=datetime.date(2026, 11, 1))
+
+    monkeypatch.setattr(provider, "_fetch_from_yfinance", fake_yfinance)
+    monkeypatch.setattr(provider, "_fetch_from_nse", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not block on 20yr jugaad_data")))
+
+    df = provider.get_historical_data("DMART.NS", start_date=None, market="NSE", interval="1d")
+    assert not df.empty
+    assert captured == {"ticker": "DMART", "suffix": ".NS"}
+
+    # Verify /engine/evaluate-signals never swallows per-ticker lookup errors
+    async def fake_fetch(client, ticker, **kwargs):
+        if ticker == "BADTICKER":
+            raise RuntimeError("upstream 502")
+        return _make_df([100.0] * 10 + [120.0], start=datetime.date(2026, 11, 1))
+
+    monkeypatch.setattr(engine_main, "_fetch_ticker_df", fake_fetch)
+    eng_client = TestClient(engine_main.app)
+    resp = eng_client.post(
+        "/engine/evaluate-signals",
+        json={"tickers": ["DMART.NS", "BADTICKER"], "strategy_name": "SMA_9", "market": "NSE"},
+    )
+    assert resp.status_code == 200
+    items = resp.json()["items"]
+    assert items[0]["ticker"] == "DMART"
+    assert items[0]["data_found"] is True
+    assert items[0]["entry_met"] is True
+    assert items[0]["error"] is None
+    assert items[1]["ticker"] == "BADTICKER"
+    assert items[1]["data_found"] is False
+    assert "upstream 502" in items[1]["error"]
+
+
+def test_evaluate_signals_syncs_with_backtester_still_holding_state(monkeypatch):
+    from fastapi.testclient import TestClient
+    import services.engine_service.main as engine_main
+
+    # Build synthetic OHLCV series where SMA(9) crosses above SMA(50) several sessions before the end
+    # and stays above SMA(50) through the latest bar -> backtester shows "Still Holding".
+    all_dates = [datetime.date(2026, 8, 1) + datetime.timedelta(days=i) for i in range(120)]
+    closes = [120.0] * 40 + [90.0] * 35 + [130.0 + (i * 1.5) for i in range(45)]
+    full_df = _make_df(closes, start=all_dates[0])
+
+    async def fake_fetch_ticker_df(client, ticker, **kwargs):
+        return full_df.copy()
+
+    monkeypatch.setattr(engine_main, "_fetch_ticker_df", fake_fetch_ticker_df)
+    eng_client = TestClient(engine_main.app)
+
+    bt_resp = eng_client.post(
+        "/engine/backtest",
+        json={
+            "tickers": ["DMART"],
+            "start_date": all_dates[70].isoformat(),
+            "end_date": all_dates[-1].isoformat(),
+            "strategy_name": "Custom",
+            "buy_rule": "SMA(9) Crosses Above SMA(50)",
+            "sell_rule": "SMA(9) Crosses Below SMA(50)",
+            "market": "NSE",
+            "interval": "1d",
+        },
+    )
+    assert bt_resp.status_code == 200
+    bt_trades = bt_resp.json()["all_trades"]
+    assert len(bt_trades) == 1
+    assert bt_trades[0]["Status"] == "Still Holding"
+    expected_entry_date = bt_trades[0]["Entry Date"]
+    assert expected_entry_date < all_dates[-1].isoformat()
+
+    sig_resp = eng_client.post(
+        "/engine/evaluate-signals",
+        json={
+            "tickers": ["DMART"],
+            "strategy_name": "Custom",
+            "buy_rule": "SMA(9) Crosses Above SMA(50)",
+            "sell_rule": "SMA(9) Crosses Below SMA(50)",
+            "market": "NSE",
+        },
+    )
+    assert sig_resp.status_code == 200
+    item = sig_resp.json()["items"][0]
+    assert item["ticker"] == "DMART"
+    assert item["data_found"] is True
+    assert item["entry_met"] is True
+    assert item["buy_signal"] is True
+    assert item["exit_met"] is False
+    assert item["sell_signal"] is False
+    assert item["still_holding"] is True
+    assert item["is_fresh_entry"] is False
+    assert item["entry_trigger_date"] == expected_entry_date
+    assert f"Holding since {expected_entry_date}" in item["position_status"]
+    assert f"Still Holding since {expected_entry_date}" in item["signal_reason"]

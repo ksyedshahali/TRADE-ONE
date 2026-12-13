@@ -1,4 +1,4 @@
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 from shared.rule_parser import validate_ticker_symbol
@@ -60,10 +60,56 @@ class BrokerConfigResponse(BaseModel):
     using_global_fallback: bool
     auto_trade_enabled: bool
     auto_trade_mode: Literal["PAPER", "LIVE"]
+    live_eligible: bool = False
     watchlist: list[str] = Field(default_factory=list)
     auto_trade_strategy_id: Optional[int] = None
     auto_trade_market: Literal["NSE", "BSE", "US"] = "NSE"
     last_watchlist_scan_at: Optional[str] = None
+    last_watchlist_scan: Optional[dict[str, Any]] = None
+
+
+class EvaluatedTickerResult(BaseModel):
+    strategy: str
+    ticker: str
+    market_ticker: str = ""
+    market: Literal["NSE", "BSE", "US"] = "NSE"
+    data_found: bool
+    close: Optional[float] = None
+    limit_price: Optional[float] = None
+    signal_date: Optional[str] = None
+    buy_signal: bool = False
+    sell_signal: bool = False
+    entry_met: bool = False
+    exit_met: bool = False
+    is_fresh_entry: bool = False
+    still_holding: bool = False
+    entry_trigger_date: Optional[str] = None
+    position_status: str = "Watching"
+    preview_status: str = "Watching"
+    error: Optional[str] = None
+    signal_reason: str = ""
+    buy_reason: str = ""
+    sell_reason: str = ""
+    reason: str = ""
+    has_open_position: bool = False
+    entry_price: Optional[float] = None
+    entry_date: Optional[str] = None
+
+
+class UserScanResponse(BaseModel):
+    ran_at: str
+    mode: Literal["PAPER", "LIVE"]
+    market: Literal["NSE", "BSE", "US"] = "NSE"
+    watchlist: list[str] = Field(default_factory=list)
+    auto_trade_enabled: bool = False
+    auto_executed: bool = False
+    kite_connected: bool = False
+    strategies_evaluated: list[dict[str, Any]] = Field(default_factory=list)
+    evaluated: list[EvaluatedTickerResult] = Field(default_factory=list)
+    buy_candidates: list[EvaluatedTickerResult] = Field(default_factory=list)
+    sell_candidates: list[EvaluatedTickerResult] = Field(default_factory=list)
+    executions: list[dict[str, Any]] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
 
 
 class ScheduledScanRequest(BaseModel):
@@ -80,7 +126,7 @@ class ScheduledScanRequest(BaseModel):
 class UserScanRequest(BaseModel):
     tickers: Optional[list[str]] = None
     strategy_id: Optional[int] = None
-    auto_execute: bool = True
+    auto_execute: bool = False
     quantity: int = Field(default=1, gt=0)
     variety: Literal["regular", "amo", "REGULAR", "AMO"] = "AMO"
     market: Optional[Literal["NSE", "BSE", "US"]] = None

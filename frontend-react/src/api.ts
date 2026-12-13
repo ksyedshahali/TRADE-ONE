@@ -175,10 +175,12 @@ export interface BrokerConfig {
   using_global_fallback: boolean;
   auto_trade_enabled: boolean;
   auto_trade_mode: "PAPER" | "LIVE";
+  live_eligible?: boolean;
   watchlist?: string[];
   auto_trade_strategy_id?: number | null;
   auto_trade_market?: MarketCode;
   last_watchlist_scan_at?: string | null;
+  last_watchlist_scan?: UserScanResponse | null;
 }
 
 export interface BrokerOrder {
@@ -197,6 +199,7 @@ export interface BrokerOrder {
 export interface UserScanCandidate {
   strategy: string;
   ticker: string;
+  market_ticker?: string;
   market?: string;
   data_found: boolean;
   close: number | null;
@@ -204,6 +207,15 @@ export interface UserScanCandidate {
   signal_date?: string | null;
   buy_signal: boolean;
   sell_signal: boolean;
+  entry_met?: boolean;
+  exit_met?: boolean;
+  is_fresh_entry?: boolean;
+  still_holding?: boolean;
+  entry_trigger_date?: string | null;
+  position_status?: string;
+  preview_status?: string;
+  error?: string | null;
+  signal_reason?: string;
   buy_reason?: string;
   sell_reason?: string;
   reason: string;
@@ -230,12 +242,14 @@ export interface UserScanResponse {
   market?: MarketCode;
   watchlist?: string[];
   auto_trade_enabled?: boolean;
+  auto_executed?: boolean;
   kite_connected: boolean;
   strategies_evaluated: Array<{ strategy_id: number | null; strategy_name: string }>;
   evaluated: UserScanCandidate[];
   buy_candidates: UserScanCandidate[];
   sell_candidates: UserScanCandidate[];
   executions: UserScanExecution[];
+  errors?: string[];
 }
 
 export interface TradeRow {

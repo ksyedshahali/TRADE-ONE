@@ -29,13 +29,151 @@ def _default_signal_evaluator(payload: dict) -> dict:
         return resp.json()
 
 
-def _parse_watchlist(raw: Optional[str]) -> list[str]:
+def normalize_ticker_for_market(ticker: str, market: str = "NSE") -> str:
+    clean = (ticker or "").strip().upper()
+    mkt = (market or "NSE").strip().upper()
+    if mkt == "NSE" and clean.endswith(".NS"):
+        return clean[:-3]
+    if mkt == "BSE" and clean.endswith(".BO"):
+        return clean[:-3]
+    return clean
+
+
+def resolve_market_ticker(ticker: str, market: str = "NSE") -> str:
+    base = normalize_ticker_for_market(ticker, market)
+    mkt = (market or "NSE").strip().upper()
+    if not base:
+        return ""
+    if mkt == "NSE" and "." not in base:
+        return f"{base}.NS"
+    if mkt == "BSE" and "." not in base:
+        return f"{base}.BO"
+    return base
+
+
+def _compute_preview_status(
+    data_found: bool,
+    entry_met: bool,
+    exit_met: bool,
+    has_open: bool,
+    error: Optional[str],
+    still_holding: bool = False,
+    entry_trigger_date: Optional[str] = None,
+) -> str:
+    if error or not data_found:
+        return "Data Lookup Failed"
+    if entry_met and not has_open:
+        if still_holding and entry_trigger_date:
+            return f"BUY AMO Ready (Holding since {entry_trigger_date})"
+        return "BUY AMO Ready"
+    if exit_met and has_open:
+        return "SELL AMO Ready"
+    if entry_met and has_open:
+        return "Already Holding"
+    if exit_met and not has_open:
+        return "SELL Ready (Not Holding)"
+    if has_open:
+        return "Holding"
+    return "Watching"
+
+
+def _extract_evaluator_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        try:
+            body = exc.response.json()
+            if isinstance(body, dict) and body.get("detail"):
+                return f"Engine evaluation error (HTTP {exc.response.status_code}): {body['detail']}"
+        except Exception:
+            pass
+        return f"Engine evaluation error (HTTP {exc.response.status_code}): {exc.response.text or exc}"
+    return f"Engine evaluation failed: {exc}"
+
+
+def hydrate_scan_snapshot(snapshot: Optional[dict]) -> Optional[dict]:
+    """Ensure persisted LastWatchlistScanJson snapshots always expose consistent fields."""
+    if not isinstance(snapshot, dict):
+        return None
+    mkt = str(snapshot.get("market") or "NSE").strip().upper()
+    if mkt not in ("NSE", "BSE", "US"):
+        mkt = "NSE"
+    hydrated_items = []
+    errors: list[str] = list(snapshot.get("errors") or [])
+    for raw_item in snapshot.get("evaluated") or []:
+        if not isinstance(raw_item, dict):
+            continue
+        it = dict(raw_item)
+        ticker = normalize_ticker_for_market(str(it.get("ticker", "")), mkt)
+        data_found = bool(it.get("data_found"))
+        entry_met = bool(it.get("entry_met") if "entry_met" in it else it.get("buy_signal")) if data_found else False
+        exit_met = bool(it.get("exit_met") if "exit_met" in it else it.get("sell_signal")) if data_found else False
+        has_open = bool(it.get("has_open_position"))
+        err_msg = it.get("error")
+        if not data_found and not err_msg:
+            err_msg = it.get("reason") or f"No market data found for '{ticker}' ({mkt})"
+        still_holding = bool(it.get("still_holding"))
+        is_fresh_entry = bool(it.get("is_fresh_entry"))
+        entry_trigger_date = it.get("entry_trigger_date")
+        position_status = it.get("position_status") or (
+            "Data Lookup Failed"
+            if not data_found
+            else "SELL Ready"
+            if exit_met
+            else f"BUY Ready (Holding since {entry_trigger_date})"
+            if entry_met and still_holding and entry_trigger_date
+            else "BUY Ready (Fresh)"
+            if entry_met
+            else "Watching"
+        )
+        it["ticker"] = ticker
+        it["market"] = mkt
+        it["market_ticker"] = it.get("market_ticker") or resolve_market_ticker(ticker, mkt)
+        it["entry_met"] = entry_met
+        it["exit_met"] = exit_met
+        it["buy_signal"] = entry_met
+        it["sell_signal"] = exit_met
+        it["is_fresh_entry"] = is_fresh_entry
+        it["still_holding"] = still_holding
+        it["entry_trigger_date"] = entry_trigger_date
+        it["position_status"] = position_status
+        it["signal_reason"] = (
+            it.get("signal_reason")
+            or it.get("buy_reason")
+            or it.get("sell_reason")
+            or it.get("reason")
+            or ""
+        )
+        it["error"] = err_msg
+        it["preview_status"] = it.get("preview_status") or _compute_preview_status(
+            data_found,
+            entry_met,
+            exit_met,
+            has_open,
+            err_msg,
+            still_holding=still_holding,
+            entry_trigger_date=entry_trigger_date,
+        )
+        hydrated_items.append(it)
+        if err_msg:
+            formatted = f"{ticker}: {err_msg}"
+            if formatted not in errors:
+                errors.append(formatted)
+    out = dict(snapshot)
+    out["market"] = mkt
+    out["watchlist"] = [normalize_ticker_for_market(t, mkt) for t in (snapshot.get("watchlist") or []) if str(t).strip()]
+    out["evaluated"] = hydrated_items
+    out["buy_candidates"] = [it for it in hydrated_items if it.get("entry_met")]
+    out["sell_candidates"] = [it for it in hydrated_items if it.get("exit_met")]
+    out["errors"] = errors
+    return out
+
+
+def _parse_watchlist(raw: Optional[str], market: str = "NSE") -> list[str]:
     if not raw:
         return []
     seen: set[str] = set()
     out: list[str] = []
     for part in raw.split(","):
-        sym = part.strip().upper()
+        sym = normalize_ticker_for_market(part, market)
         if sym and sym not in seen:
             seen.add(sym)
             out.append(sym)
@@ -47,6 +185,7 @@ def _resolve_strategy_tickers(
     open_tickers: list[str],
     tickers_override: Optional[list[str]],
     user_watchlist: Optional[list[str]] = None,
+    market: str = "NSE",
 ) -> list[str]:
     settings = get_settings()
     raw_list: list[str] = []
@@ -66,7 +205,7 @@ def _resolve_strategy_tickers(
     seen: set[str] = set()
     unique: list[str] = []
     for sym in raw_list:
-        clean = sym.strip().upper()
+        clean = normalize_ticker_for_market(sym, market)
         if clean and clean not in seen:
             seen.add(clean)
             unique.append(clean)
@@ -167,7 +306,7 @@ def _scan_user_strategies(
     for tr in open_trades:
         if (tr.Status or "") in _CLOSED_STATUSES:
             continue
-        t_sym = (tr.Ticker or "").strip().upper()
+        t_sym = normalize_ticker_for_market(tr.Ticker or "", clean_market)
         if t_sym and t_sym not in open_by_ticker:
             open_by_ticker[t_sym] = tr
 
@@ -181,6 +320,7 @@ def _scan_user_strategies(
             list(open_by_ticker.keys()),
             tickers_override,
             user_watchlist=user_watchlist,
+            market=clean_market,
         )
         if not scan_tickers:
             continue
@@ -203,35 +343,121 @@ def _scan_user_strategies(
                 }
             )
         except Exception as exc:
-            logger.error(f"Signal evaluation failed uid={user.UserID} strategy={strat.StrategyName}: {exc}")
-            executions.append(
-                {
-                    "user_id": user.UserID,
-                    "strategy": strat.StrategyName,
-                    "executed": False,
-                    "reason": f"Engine evaluation failed: {exc}",
-                }
-            )
+            err_msg = _extract_evaluator_error(exc)
+            logger.error(f"Signal evaluation failed uid={user.UserID} strategy={strat.StrategyName}: {err_msg}")
+            for sym in scan_tickers:
+                open_tr = open_by_ticker.get(sym)
+                evaluated_items.append(
+                    {
+                        "strategy": strat.StrategyName,
+                        "ticker": sym,
+                        "market_ticker": resolve_market_ticker(sym, clean_market),
+                        "market": clean_market,
+                        "data_found": False,
+                        "close": None,
+                        "limit_price": None,
+                        "signal_date": None,
+                        "buy_signal": False,
+                        "sell_signal": False,
+                        "entry_met": False,
+                        "exit_met": False,
+                        "is_fresh_entry": False,
+                        "still_holding": False,
+                        "entry_trigger_date": None,
+                        "position_status": "Data Lookup Failed",
+                        "preview_status": "Data Lookup Failed",
+                        "error": err_msg,
+                        "signal_reason": err_msg,
+                        "buy_reason": "",
+                        "sell_reason": "",
+                        "reason": err_msg,
+                        "has_open_position": open_tr is not None,
+                        "entry_price": float(open_tr.EntryPrice) if open_tr and open_tr.EntryPrice is not None else None,
+                        "entry_date": open_tr.EntryDate if open_tr else None,
+                    }
+                )
+                if auto_execute:
+                    executions.append(
+                        {
+                            "user_id": user.UserID,
+                            "strategy": strat.StrategyName,
+                            "ticker": sym,
+                            "side": "SCAN",
+                            "mode": mode,
+                            "executed": False,
+                            "order_id": None,
+                            "reason": err_msg,
+                        }
+                    )
             continue
 
+        returned_tickers: set[str] = set()
         for item in eval_resp.get("items", []):
-            ticker = str(item.get("ticker", "")).strip().upper()
+            ticker = normalize_ticker_for_market(str(item.get("ticker", "")), clean_market)
             if not ticker:
                 continue
+            returned_tickers.add(ticker)
 
             open_tr = open_by_ticker.get(ticker)
             has_open = open_tr is not None
+            data_found = bool(item.get("data_found"))
+            entry_met = bool(item.get("entry_met") if "entry_met" in item else item.get("buy_signal")) if data_found else False
+            exit_met = bool(item.get("exit_met") if "exit_met" in item else item.get("sell_signal")) if data_found else False
+            still_holding = bool(item.get("still_holding")) if data_found else False
+            is_fresh_entry = bool(item.get("is_fresh_entry")) if data_found else False
+            entry_trigger_date = item.get("entry_trigger_date") if data_found else None
+            item_error = item.get("error")
+            if not data_found and not item_error:
+                item_error = item.get("reason") or f"No market data found for '{ticker}' ({clean_market})"
+            position_status = item.get("position_status") or (
+                "Data Lookup Failed"
+                if not data_found
+                else "SELL Ready"
+                if exit_met
+                else f"BUY Ready (Holding since {entry_trigger_date})"
+                if entry_met and still_holding and entry_trigger_date
+                else "BUY Ready (Fresh)"
+                if entry_met
+                else "Watching"
+            )
+            signal_reason = (
+                item.get("signal_reason")
+                or item.get("buy_reason")
+                or item.get("sell_reason")
+                or item.get("reason")
+                or ""
+            )
+            preview_status = _compute_preview_status(
+                data_found,
+                entry_met,
+                exit_met,
+                has_open,
+                item_error,
+                still_holding=still_holding,
+                entry_trigger_date=entry_trigger_date,
+            )
+
             evaluated_items.append(
                 {
                     "strategy": strat.StrategyName,
                     "ticker": ticker,
+                    "market_ticker": resolve_market_ticker(ticker, clean_market),
                     "market": clean_market,
-                    "data_found": bool(item.get("data_found")),
+                    "data_found": data_found,
                     "close": item.get("close"),
                     "limit_price": item.get("limit_price"),
                     "signal_date": item.get("signal_date"),
-                    "buy_signal": bool(item.get("buy_signal")),
-                    "sell_signal": bool(item.get("sell_signal")),
+                    "buy_signal": entry_met,
+                    "sell_signal": exit_met,
+                    "entry_met": entry_met,
+                    "exit_met": exit_met,
+                    "is_fresh_entry": is_fresh_entry,
+                    "still_holding": still_holding,
+                    "entry_trigger_date": entry_trigger_date,
+                    "position_status": position_status,
+                    "preview_status": preview_status,
+                    "error": item_error,
+                    "signal_reason": signal_reason,
                     "buy_reason": item.get("buy_reason") or "",
                     "sell_reason": item.get("sell_reason") or "",
                     "reason": item.get("reason", ""),
@@ -241,7 +467,7 @@ def _scan_user_strategies(
                 }
             )
 
-            if not item.get("data_found"):
+            if not data_found:
                 continue
 
             close_p = float(item.get("close") or 0.0)
@@ -369,6 +595,41 @@ def _scan_user_strategies(
                     }
                 )
 
+        # Ensure every requested ticker gets an explicit row even if omitted by the evaluator response
+        for sym in scan_tickers:
+            if sym not in returned_tickers:
+                open_tr = open_by_ticker.get(sym)
+                missing_err = f"Signal evaluation returned no result for '{sym}' ({clean_market})"
+                evaluated_items.append(
+                    {
+                        "strategy": strat.StrategyName,
+                        "ticker": sym,
+                        "market_ticker": resolve_market_ticker(sym, clean_market),
+                        "market": clean_market,
+                        "data_found": False,
+                        "close": None,
+                        "limit_price": None,
+                        "signal_date": None,
+                        "buy_signal": False,
+                        "sell_signal": False,
+                        "entry_met": False,
+                        "exit_met": False,
+                        "is_fresh_entry": False,
+                        "still_holding": False,
+                        "entry_trigger_date": None,
+                        "position_status": "Data Lookup Failed",
+                        "preview_status": "Data Lookup Failed",
+                        "error": missing_err,
+                        "signal_reason": missing_err,
+                        "buy_reason": "",
+                        "sell_reason": "",
+                        "reason": missing_err,
+                        "has_open_position": open_tr is not None,
+                        "entry_price": float(open_tr.EntryPrice) if open_tr and open_tr.EntryPrice is not None else None,
+                        "entry_date": open_tr.EntryDate if open_tr else None,
+                    }
+                )
+
     return evaluated_items, executions
 
 
@@ -439,12 +700,15 @@ def run_user_scan(
         ]
 
     # Persist per-user watchlist + selected strategy + market when scanning explicit tickers
-    user_watchlist = _parse_watchlist(getattr(user, "AutoTradeWatchlist", None))
-    if save_watchlist and tickers_override:
-        cleaned_override = _parse_watchlist(",".join(tickers_override))
-        if cleaned_override:
-            user.AutoTradeWatchlist = ",".join(cleaned_override)
-            user_watchlist = cleaned_override
+    cleaned_override = (
+        _parse_watchlist(",".join(tickers_override), market=effective_market)
+        if tickers_override
+        else None
+    )
+    user_watchlist = _parse_watchlist(getattr(user, "AutoTradeWatchlist", None), market=effective_market)
+    if save_watchlist and cleaned_override:
+        user.AutoTradeWatchlist = ",".join(cleaned_override)
+        user_watchlist = cleaned_override
         if strategy_id is not None:
             user.AutoTradeStrategyID = strategy_id
         if market is not None:
@@ -467,6 +731,7 @@ def run_user_scan(
                 "market": effective_market,
                 "watchlist": [],
                 "auto_trade_enabled": bool(user.AutoTradeEnabled),
+                "auto_executed": False,
                 "kite_connected": bool(user.KiteAccessTokenEncrypted),
                 "strategies_evaluated": [
                     {"strategy_id": getattr(s, "StrategyID", None), "strategy_name": s.StrategyName}
@@ -476,13 +741,14 @@ def run_user_scan(
                 "buy_candidates": [],
                 "sell_candidates": [],
                 "executions": [],
+                "errors": [],
             }
 
     evaluated_items, executions = _scan_user_strategies(
         db=db,
         user=user,
         strategies=strategies,
-        tickers_override=tickers_override,
+        tickers_override=cleaned_override,
         quantity=quantity,
         auto_execute=auto_execute,
         variety=variety,
@@ -492,21 +758,30 @@ def run_user_scan(
         market=effective_market,
     )
 
+    errors: list[str] = []
+    for it in evaluated_items:
+        if it.get("error"):
+            msg = f"{it['ticker']}: {it['error']}"
+            if msg not in errors:
+                errors.append(msg)
+
     result = {
         "ran_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "mode": mode,
         "market": effective_market,
         "watchlist": user_watchlist,
         "auto_trade_enabled": bool(user.AutoTradeEnabled),
+        "auto_executed": bool(auto_execute),
         "kite_connected": bool(user.KiteAccessTokenEncrypted),
         "strategies_evaluated": [
             {"strategy_id": getattr(s, "StrategyID", None), "strategy_name": s.StrategyName}
             for s in strategies
         ],
         "evaluated": evaluated_items,
-        "buy_candidates": [it for it in evaluated_items if it.get("buy_signal")],
-        "sell_candidates": [it for it in evaluated_items if it.get("sell_signal")],
+        "buy_candidates": [it for it in evaluated_items if it.get("entry_met")],
+        "sell_candidates": [it for it in evaluated_items if it.get("exit_met")],
         "executions": executions,
+        "errors": errors,
     }
 
     if user_watchlist or evaluated_items:
@@ -557,11 +832,21 @@ def run_scheduled_scan(
                 .order_by(UserStrategy.StrategyID.asc())
                 .all()
             )
-        if not strategies:
-            continue
-
-        user_watchlist = _parse_watchlist(getattr(user, "AutoTradeWatchlist", None))
         user_market = (getattr(user, "AutoTradeMarket", None) or "NSE").strip().upper()
+        user_watchlist = _parse_watchlist(getattr(user, "AutoTradeWatchlist", None), market=user_market)
+        if not strategies:
+            if not user_watchlist:
+                continue
+            strategies = [
+                UserStrategy(
+                    UserID=user.UserID,
+                    Ticker="PORTFOLIO",
+                    StrategyName="SMA_9",
+                    BuyRule="",
+                    SellRule="",
+                )
+            ]
+
         _, user_executions = _scan_user_strategies(
             db=db,
             user=user,
@@ -605,7 +890,7 @@ def warm_watchlist_caches(
     pairs: set[tuple[str, str]] = set()
     for u in users:
         mkt = user_market_by_id.get(u.UserID, "NSE")
-        for sym in _parse_watchlist(getattr(u, "AutoTradeWatchlist", None)):
+        for sym in _parse_watchlist(getattr(u, "AutoTradeWatchlist", None), market=mkt):
             pairs.add((sym, mkt))
     for tr in open_trades:
         if (tr.Status or "") in _CLOSED_STATUSES:
@@ -636,7 +921,8 @@ def run_daily_watchlist_scans(
     total_items = 0
 
     for user in users:
-        wl = _parse_watchlist(getattr(user, "AutoTradeWatchlist", None))
+        user_mkt = (getattr(user, "AutoTradeMarket", None) or "NSE").strip().upper()
+        wl = _parse_watchlist(getattr(user, "AutoTradeWatchlist", None), market=user_mkt)
         if not wl:
             continue
         try:

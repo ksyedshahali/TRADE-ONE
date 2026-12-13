@@ -195,6 +195,261 @@ def evaluate_latest_custom_signals(
     }
 
 
+def _match_sell_branches(
+    sell_branches: list[RuleBranch],
+    curr_row: pd.Series,
+    prev_row: Optional[pd.Series],
+    entry_price: Optional[float],
+    entry_date,
+    curr_date,
+    prev_date,
+) -> tuple[Optional[float], Optional[str], bool]:
+    """Evaluate SELL branches against current bar; returns (exit_price, exit_reason, should_lock)."""
+    open_p = float(curr_row["Open"])
+    high_p = float(curr_row["High"])
+    close_p = float(curr_row["Close"])
+    for branch in sell_branches:
+        if branch.lock_profit_pct is not None:
+            if entry_price is not None and entry_price > 0:
+                target_price = entry_price * (1.0 + branch.lock_profit_pct / 100.0)
+                hit_target = high_p >= target_price or close_p >= target_price
+                other_ok = all(
+                    _eval_comparison(c, curr_row, prev_row, entry_price, entry_date, curr_date, prev_date)
+                    for c in branch.comparisons
+                )
+                if hit_target and other_ok:
+                    exit_price = open_p if open_p >= target_price else target_price
+                    return exit_price, f"Lock Ticker on {branch.lock_profit_pct:g}% Profit", True
+        elif branch.comparisons and all(
+            _eval_comparison(c, curr_row, prev_row, entry_price, entry_date, curr_date, prev_date)
+            for c in branch.comparisons
+        ):
+            return close_p, branch.raw, False
+    return None, None, False
+
+
+def evaluate_custom_strategy_state(
+    df_full: pd.DataFrame,
+    buy_rule: Optional[str],
+    sell_rule: Optional[str],
+    entry_price: Optional[float] = None,
+    entry_date=None,
+) -> dict:
+    """Run custom BUY/SELL rules across df_full (matching backtester state) and evaluate the latest bar."""
+    buy_branches = parse_rule_expression(buy_rule, "buy") if (buy_rule and buy_rule.strip()) else []
+    sell_branches = parse_rule_expression(sell_rule, "sell") if (sell_rule and sell_rule.strip()) else []
+    if not buy_branches and not sell_branches:
+        raise ValueError("At least one of buy_rule or sell_rule must be provided.")
+
+    df = _apply_required_indicators(df_full, buy_branches + sell_branches)
+    if df.empty:
+        return {
+            "buy_signal": False,
+            "sell_signal": False,
+            "entry_met": False,
+            "exit_met": False,
+            "is_fresh_entry": False,
+            "still_holding": False,
+            "entry_trigger_date": None,
+            "position_status": "Data Lookup Failed",
+            "limit_price": None,
+            "signal_date": None,
+            "buy_reason": "",
+            "sell_reason": "",
+            "signal_reason": "No market data",
+            "reason": "No market data",
+        }
+
+    dates = list(df.index)
+    rows = [df.iloc[i] for i in range(len(df))]
+    last_idx = len(rows) - 1
+
+    in_position = False
+    sim_entry_price = 0.0
+    sim_entry_date = None
+    sim_entry_reason = ""
+    sim_limit_price: Optional[float] = None
+    armed_limit: Optional[dict] = None
+    ticker_locked = False
+
+    entered_on_last_bar = False
+    armed_on_last_bar = False
+    exited_on_last_bar = False
+    last_exit_reason = ""
+
+    for i, (curr_date, curr_row) in enumerate(zip(dates, rows)):
+        prev_row = rows[i - 1] if i > 0 else None
+        prev_date = dates[i - 1] if i > 0 else None
+        open_p = float(curr_row["Open"])
+        low_p = float(curr_row["Low"])
+        close_p = float(curr_row["Close"])
+        entered_at_close = False
+
+        if armed_limit is not None and not in_position and not ticker_locked:
+            ceiling = armed_limit["limit_ceiling"]
+            if open_p <= ceiling:
+                in_position = True
+                sim_entry_price = open_p
+                sim_entry_date = curr_date
+                sim_entry_reason = armed_limit["reason"]
+                sim_limit_price = round(ceiling, 2)
+            elif low_p <= ceiling:
+                in_position = True
+                sim_entry_price = ceiling
+                sim_entry_date = curr_date
+                sim_entry_reason = armed_limit["reason"]
+                sim_limit_price = round(ceiling, 2)
+            if in_position and i == last_idx:
+                entered_on_last_bar = True
+            armed_limit = None
+
+        if not in_position and not ticker_locked:
+            for branch in buy_branches:
+                if all(
+                    _eval_comparison(c, curr_row, prev_row, None, None, curr_date, prev_date)
+                    for c in branch.comparisons
+                ):
+                    if branch.limit_zone_pct is not None:
+                        ref_price = (
+                            float(curr_row["Listing_Month_High"])
+                            if _branch_uses_listing_month(branch) and pd.notna(curr_row.get("Listing_Month_High"))
+                            else close_p
+                        )
+                        limit_ceiling = round(ref_price * (1.0 + branch.limit_zone_pct / 100.0), 2)
+                        armed_limit = {"limit_ceiling": limit_ceiling, "reason": branch.raw}
+                        if i == last_idx:
+                            armed_on_last_bar = True
+                    else:
+                        in_position = True
+                        sim_entry_price = close_p
+                        sim_entry_date = curr_date
+                        sim_entry_reason = branch.raw
+                        sim_limit_price = round(close_p, 2)
+                        entered_at_close = True
+                        if i == last_idx:
+                            entered_on_last_bar = True
+                    break
+
+        if in_position and not entered_at_close:
+            exit_price, exit_reason, should_lock = _match_sell_branches(
+                sell_branches,
+                curr_row,
+                prev_row,
+                sim_entry_price,
+                sim_entry_date,
+                curr_date,
+                prev_date,
+            )
+            if exit_price is not None:
+                in_position = False
+                sim_entry_price = 0.0
+                sim_entry_date = None
+                if should_lock:
+                    ticker_locked = True
+                if i == last_idx:
+                    exited_on_last_bar = True
+                    last_exit_reason = exit_reason or ""
+
+    curr_row = rows[-1]
+    curr_date = dates[-1]
+    prev_row = rows[-2] if len(rows) >= 2 else None
+    prev_date = dates[-2] if len(dates) >= 2 else None
+    close_p = round(float(curr_row["Close"]), 2)
+    signal_date = _fmt_dt(curr_date, False)
+
+    # Also evaluate latest bar against explicit open TradeLog position (or stateless sell rule when flat)
+    external_exit_reason = ""
+    if entry_price is not None and entry_price > 0:
+        ext_exit_p, ext_reason, _ = _match_sell_branches(
+            sell_branches, curr_row, prev_row, entry_price, entry_date, curr_date, prev_date
+        )
+        if ext_exit_p is not None:
+            external_exit_reason = ext_reason or ""
+    elif not in_position and not exited_on_last_bar and not armed_on_last_bar and sell_branches:
+        ext_exit_p, ext_reason, _ = _match_sell_branches(
+            sell_branches, curr_row, prev_row, None, None, curr_date, prev_date
+        )
+        if ext_exit_p is not None:
+            external_exit_reason = ext_reason or ""
+
+    if exited_on_last_bar or external_exit_reason:
+        sell_reason = last_exit_reason if exited_on_last_bar else external_exit_reason
+        return {
+            "buy_signal": False,
+            "sell_signal": True,
+            "entry_met": False,
+            "exit_met": True,
+            "is_fresh_entry": False,
+            "still_holding": False,
+            "entry_trigger_date": _fmt_dt(sim_entry_date, False) if sim_entry_date is not None else None,
+            "position_status": "SELL Ready",
+            "limit_price": close_p,
+            "signal_date": signal_date,
+            "buy_reason": "",
+            "sell_reason": sell_reason,
+            "signal_reason": sell_reason,
+            "reason": f"SELL: {sell_reason}",
+        }
+
+    if armed_on_last_bar or entered_on_last_bar:
+        buy_reason = armed_limit["reason"] if armed_on_last_bar else sim_entry_reason
+        limit_p = armed_limit["limit_ceiling"] if armed_on_last_bar else (sim_limit_price or close_p)
+        signal_reason = f"{buy_reason} (Triggered {signal_date})"
+        return {
+            "buy_signal": True,
+            "sell_signal": False,
+            "entry_met": True,
+            "exit_met": False,
+            "is_fresh_entry": True,
+            "still_holding": False,
+            "entry_trigger_date": signal_date,
+            "position_status": "BUY Ready (Fresh)",
+            "limit_price": limit_p,
+            "signal_date": signal_date,
+            "buy_reason": buy_reason,
+            "sell_reason": "",
+            "signal_reason": signal_reason,
+            "reason": f"BUY: {signal_reason}",
+        }
+
+    if in_position and sim_entry_date is not None:
+        entry_dt_str = _fmt_dt(sim_entry_date, False)
+        signal_reason = f"{sim_entry_reason} — Still Holding since {entry_dt_str}"
+        return {
+            "buy_signal": True,
+            "sell_signal": False,
+            "entry_met": True,
+            "exit_met": False,
+            "is_fresh_entry": False,
+            "still_holding": True,
+            "entry_trigger_date": entry_dt_str,
+            "position_status": f"BUY Ready (Holding since {entry_dt_str})",
+            "limit_price": close_p,
+            "signal_date": signal_date,
+            "buy_reason": signal_reason,
+            "sell_reason": "",
+            "signal_reason": signal_reason,
+            "reason": f"BUY: {signal_reason}",
+        }
+
+    return {
+        "buy_signal": False,
+        "sell_signal": False,
+        "entry_met": False,
+        "exit_met": False,
+        "is_fresh_entry": False,
+        "still_holding": False,
+        "entry_trigger_date": None,
+        "position_status": "Watching",
+        "limit_price": close_p,
+        "signal_date": signal_date,
+        "buy_reason": "",
+        "sell_reason": "",
+        "signal_reason": "No signal",
+        "reason": "No signal",
+    }
+
+
 def _days_between(start_dt, end_dt) -> int:
     s = pd.Timestamp(start_dt)
     e = pd.Timestamp(end_dt)
@@ -357,30 +612,15 @@ def run_custom_strategy_backtest(
 
         # 3. Evaluate SELL branches if holding
         if in_position and not entered_at_close:
-            exit_price: Optional[float] = None
-            exit_reason: Optional[str] = None
-            should_lock = False
-
-            for branch in sell_branches:
-                if branch.lock_profit_pct is not None:
-                    target_price = entry_price * (1.0 + branch.lock_profit_pct / 100.0)
-                    hit_target = high_p >= target_price or close_p >= target_price
-                    other_ok = all(
-                        _eval_comparison(c, curr_row, prev_row, entry_price, entry_date, curr_date, prev_date)
-                        for c in branch.comparisons
-                    )
-                    if hit_target and other_ok:
-                        exit_price = open_p if open_p >= target_price else target_price
-                        exit_reason = f"Lock Ticker on {branch.lock_profit_pct:g}% Profit"
-                        should_lock = True
-                        break
-                elif branch.comparisons and all(
-                    _eval_comparison(c, curr_row, prev_row, entry_price, entry_date, curr_date, prev_date)
-                    for c in branch.comparisons
-                ):
-                    exit_price = close_p
-                    exit_reason = branch.raw
-                    break
+            exit_price, exit_reason, should_lock = _match_sell_branches(
+                sell_branches,
+                curr_row,
+                prev_row,
+                entry_price,
+                entry_date,
+                curr_date,
+                prev_date,
+            )
 
             if exit_price is not None:
                 pnl_pct = ((exit_price - entry_price) / entry_price) * 100.0

@@ -25,6 +25,7 @@ import {
   DownloadIcon,
   ExternalLinkIcon,
   InfoIcon,
+  LockIcon,
   PanelLeftCloseIcon,
   PlugIcon,
   RefreshIcon,
@@ -42,6 +43,83 @@ const MARKET_OPTIONS: Array<{ label: string; code: MarketCode }> = [
   { label: "India (BSE)", code: "BSE" },
   { label: "US (NASDAQ/NYSE)", code: "US" },
 ];
+
+type ScheduleTier = "OFF" | "PAPER" | "LIVE";
+
+function normalizeDisplayTicker(ticker: string, market?: string): string {
+  const clean = ticker.trim().toUpperCase();
+  const mkt = (market || "NSE").trim().toUpperCase();
+  if (mkt === "NSE" && clean.endsWith(".NS")) return clean.slice(0, -3);
+  if (mkt === "BSE" && clean.endsWith(".BO")) return clean.slice(0, -3);
+  return clean;
+}
+
+function formatMarketPrice(price: number | null | undefined, market?: string): string {
+  if (price === null || price === undefined || Number.isNaN(price)) return "-";
+  const mkt = (market || "NSE").trim().toUpperCase();
+  const isUs = mkt === "US";
+  const prefix = isUs ? "$" : "₹";
+  const formatted = price.toLocaleString(isUs ? "en-US" : "en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return `${prefix}${formatted}`;
+}
+
+function summarizeScanOutcome(
+  res: UserScanResponse,
+  expectedTickers: string[],
+  contextLabel: string
+): { errorMsg: string | null; warningMsg: string | null; noticeMsg: string | null } {
+  const activeMarket = res.market || "NSE";
+  const evaluated = res.evaluated || [];
+  const failedItems = evaluated.filter((it) => !it.data_found || Boolean(it.error));
+  const missingTickers = expectedTickers.filter(
+    (sym) =>
+      !evaluated.some(
+        (it) => normalizeDisplayTicker(it.ticker, activeMarket) === normalizeDisplayTicker(sym, activeMarket)
+      )
+  );
+
+  const issues: string[] = [];
+  for (const item of failedItems) {
+    const cleanSym = normalizeDisplayTicker(item.ticker, activeMarket);
+    issues.push(`${cleanSym}: ${item.error || item.reason || "No market data found"}`);
+  }
+  for (const sym of missingTickers) {
+    issues.push(`${normalizeDisplayTicker(sym, activeMarket)}: No scan result returned`);
+  }
+  for (const err of res.errors || []) {
+    if (!issues.includes(err)) {
+      issues.push(err);
+    }
+  }
+
+  const buyCount = res.buy_candidates.length;
+  const sellCount = res.sell_candidates.length;
+
+  if (issues.length > 0) {
+    const summaryText = issues.slice(0, 3).join(" | ");
+    if (failedItems.length + missingTickers.length >= Math.max(expectedTickers.length, evaluated.length, 1)) {
+      return {
+        errorMsg: `${contextLabel} failed: ${summaryText}`,
+        warningMsg: null,
+        noticeMsg: null,
+      };
+    }
+    return {
+      errorMsg: null,
+      warningMsg: `${contextLabel} completed with lookup issue(s): ${summaryText}`,
+      noticeMsg: `${contextLabel}: ${buyCount} met entry, ${sellCount} met exit.`,
+    };
+  }
+
+  return {
+    errorMsg: null,
+    warningMsg: null,
+    noticeMsg: `${contextLabel}: ${buyCount} met entry, ${sellCount} met exit across ${evaluated.length} stock(s).`,
+  };
+}
 
 interface BrokerAutoTradeViewProps {
   currentUser: UserProfile;
@@ -84,7 +162,6 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
   const [scannerMarket, setScannerMarket] = useState<MarketCode>("NSE");
   const [scannerStocks, setScannerStocks] = useState<string[]>([]);
   const [savedWatchlist, setSavedWatchlist] = useState<string[]>([]);
-  const [scanAutoExec, setScanAutoExec] = useState(true);
   const [scanOutput, setScanOutput] = useState<UserScanResponse | null>(null);
   const watchlistHydratedRef = useRef(false);
   const [adminExecutions, setAdminExecutions] = useState<{
@@ -97,20 +174,22 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
   const [orders, setOrders] = useState<BrokerOrder[]>([]);
 
   const [loading, setLoading] = useState(false);
+  const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
 
-  const refreshAll = useCallback(async (skipSignals = false) => {
-    setError(null);
-    setWarning(null);
+  const refreshAll = useCallback(async (skipSignals = false, preserveMessages = false) => {
+    if (!preserveMessages) {
+      setError(null);
+      setWarning(null);
+    }
 
-    const [cfgRes, statusRes, stratRes, tradeRes, signalsRes] = await Promise.allSettled([
+    const [cfgRes, statusRes, stratRes, tradeRes] = await Promise.allSettled([
       api.getBrokerConfig(),
       api.getBrokerStatus(),
       api.getStrategies(),
       api.getTrades(),
-      skipSignals ? Promise.resolve(null) : api.getWatchlistSignals(),
     ]);
 
     const errors: string[] = [];
@@ -146,17 +225,20 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
       );
     }
 
+    let loadedWatchlist: string[] = [];
+    let loadedMarket: MarketCode = "NSE";
+
     if (cfgRes.status === "fulfilled") {
       const cfg = cfgRes.value;
+      loadedMarket = cfg.auto_trade_market || "NSE";
+      loadedWatchlist = (cfg.watchlist || []).map((t) => normalizeDisplayTicker(t, loadedMarket));
       setConfig(cfg);
-      setAutoEnabled(cfg.auto_trade_enabled);
-      setAutoMode(cfg.auto_trade_mode);
-      setSavedWatchlist(cfg.watchlist || []);
+      setAutoEnabled(Boolean(cfg.auto_trade_enabled));
+      setAutoMode(cfg.auto_trade_mode || "PAPER");
+      setSavedWatchlist(loadedWatchlist);
       if (!watchlistHydratedRef.current) {
-        setScannerStocks(cfg.watchlist || []);
-        if (cfg.auto_trade_market) {
-          setScannerMarket(cfg.auto_trade_market);
-        }
+        setScannerStocks(loadedWatchlist);
+        setScannerMarket(loadedMarket);
         if (
           cfg.auto_trade_strategy_id &&
           loadedStrategies.some((s) => s.StrategyID === cfg.auto_trade_strategy_id)
@@ -165,25 +247,18 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
         }
         watchlistHydratedRef.current = true;
       }
+      if (!skipSignals && cfg.last_watchlist_scan && (cfg.last_watchlist_scan.evaluated?.length || 0) > 0) {
+        setScanOutput(cfg.last_watchlist_scan);
+      }
     } else {
       setConfig(null);
       const reason = cfgRes.reason;
       if (reason instanceof ApiError && reason.status === 404) {
         setWarning(
-          "Broker auto-trade config (/api/broker/config) is unavailable on the running backend container; rebuild backend services to enable 8:40 AM config."
+          "Broker auto-trade config (/api/broker/config) is unavailable on the running backend container; rebuild backend services to enable configuration."
         );
       } else {
         errors.push(reason instanceof ApiError ? reason.message : "Failed to load broker config.");
-      }
-    }
-
-    if (!skipSignals && signalsRes.status === "fulfilled" && signalsRes.value) {
-      const sig = signalsRes.value;
-      if (sig.watchlist) {
-        setSavedWatchlist((prev) => (prev.length > 0 ? prev : sig.watchlist || []));
-      }
-      if (sig.evaluated && sig.evaluated.length > 0) {
-        setScanOutput(sig);
       }
     }
 
@@ -229,6 +304,27 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
     if (errors.length > 0) {
       setError(errors.join(" | "));
     }
+
+    if (!skipSignals && loadedWatchlist.length > 0) {
+      try {
+        const sig = await api.getWatchlistSignals();
+        if (sig.watchlist) {
+          setSavedWatchlist(sig.watchlist.map((t) => normalizeDisplayTicker(t, sig.market || loadedMarket)));
+        }
+        if (sig.evaluated && sig.evaluated.length > 0) {
+          setScanOutput(sig);
+          const outcome = summarizeScanOutcome(sig, loadedWatchlist, "Watchlist refresh");
+          if (outcome.errorMsg) {
+            setError((prev) => prev || outcome.errorMsg);
+          } else if (outcome.warningMsg) {
+            setWarning((prev) => prev || outcome.warningMsg);
+          }
+        }
+      } catch (sigErr) {
+        const msg = sigErr instanceof ApiError ? sigErr.message : "Failed to refresh watchlist signals.";
+        setWarning((prev) => prev || msg);
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -237,6 +333,17 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
 
   const selectedStrategy =
     strategies.find((s) => s.StrategyID === selectedStratId) || null;
+
+  const hasPersonalCredentials = Boolean(config?.key_configured && config?.secret_configured);
+  const hasActiveSession = Boolean(config?.token_configured && connected);
+  const liveEligible = Boolean(
+    (config?.live_eligible ?? (hasPersonalCredentials && config?.token_configured)) && connected
+  );
+  const scheduleTier: ScheduleTier = !autoEnabled
+    ? "OFF"
+    : autoMode === "LIVE"
+    ? "LIVE"
+    : "PAPER";
 
   async function handleConnectAccount(e: React.FormEvent) {
     e.preventDefault();
@@ -247,8 +354,8 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
     try {
       await api.setBrokerToken(requestToken.trim());
       setRequestToken("");
-      setNotice("✅ Connected to Kite!");
-      await refreshAll();
+      setNotice("Connected to Kite! Daily session is active.");
+      await refreshAll(true, true);
       onBrokerBannerSync();
     } catch (err) {
       setError(
@@ -259,30 +366,29 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
     }
   }
 
-  async function handleSaveConfig(e: React.FormEvent) {
+  async function handleSaveCredentials(e: React.FormEvent) {
     e.preventDefault();
+    if (!apiKeyInput.trim() && !apiSecretInput.trim()) {
+      setWarning("Enter a Kite API Key and/or API Secret before saving.");
+      return;
+    }
     setError(null);
+    setWarning(null);
     setNotice(null);
     setLoading(true);
     try {
       const updated = await api.updateBrokerConfig({
         kite_api_key: apiKeyInput.trim() || undefined,
         kite_api_secret: apiSecretInput.trim() || undefined,
-        auto_trade_enabled: autoEnabled,
-        auto_trade_mode: autoMode,
       });
       setConfig(updated);
       setApiKeyInput("");
       setApiSecretInput("");
-      setNotice(
-        `Saved broker config (8:40 AM IST: ${updated.auto_trade_enabled ? "ON" : "OFF"}, Mode: ${
-          updated.auto_trade_mode
-        }).`
-      );
-      await refreshAll();
+      setNotice("Personal Kite API credentials saved securely.");
+      await refreshAll(true, true);
       onBrokerBannerSync();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to save broker config.");
+      setError(err instanceof ApiError ? err.message : "Failed to save Kite credentials.");
     } finally {
       setLoading(false);
     }
@@ -290,16 +396,54 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
 
   async function handleClearCredentials() {
     setError(null);
+    setWarning(null);
     setNotice(null);
     setLoading(true);
     try {
       const updated = await api.updateBrokerConfig({ clear_credentials: true });
       setConfig(updated);
-      setNotice("Saved Kite credentials cleared.");
-      await refreshAll();
+      setAutoEnabled(updated.auto_trade_enabled);
+      setAutoMode(updated.auto_trade_mode);
+      setNotice("Saved Kite credentials cleared and Auto-Trade Schedule reset to OFF.");
+      await refreshAll(true, true);
       onBrokerBannerSync();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to clear credentials.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleScheduleChange(nextTier: ScheduleTier) {
+    if (nextTier === scheduleTier) return;
+    if (nextTier === "LIVE" && !liveEligible) {
+      setError(
+        "LIVE auto-trading is locked until you save personal Kite API credentials and connect an active daily Kite session."
+      );
+      return;
+    }
+    setError(null);
+    setWarning(null);
+    setNotice(null);
+    setLoading(true);
+    try {
+      const updated = await api.updateBrokerConfig({
+        auto_trade_enabled: nextTier !== "OFF",
+        auto_trade_mode: nextTier === "LIVE" ? "LIVE" : "PAPER",
+      });
+      setConfig(updated);
+      setAutoEnabled(updated.auto_trade_enabled);
+      setAutoMode(updated.auto_trade_mode);
+      if (!updated.auto_trade_enabled) {
+        setNotice("Scheduled Auto-Trade turned OFF.");
+      } else if (updated.auto_trade_mode === "LIVE") {
+        setNotice("Scheduled Auto-Trade set to ON (LIVE) — real Limit AMO orders at 08:40 AM IST.");
+      } else {
+        setNotice("Scheduled Auto-Trade set to ON (PAPER) — simulated 08:40 AM IST Limit AMO + Ledger.");
+      }
+      onBrokerBannerSync();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to update Auto-Trade Schedule.");
     } finally {
       setLoading(false);
     }
@@ -313,7 +457,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
     try {
       await api.deleteStrategy(selectedStrategy.StrategyID);
       setNotice(`Deleted strategy "${selectedStrategy.StrategyName}".`);
-      await refreshAll();
+      await refreshAll(true);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to delete strategy.");
     } finally {
@@ -321,230 +465,136 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
     }
   }
 
-  async function runScannerFlow(executeOrders: boolean) {
-    if (scannerStocks.length === 0) {
-      setWarning("Select at least one stock in the Scanner before running.");
+  async function handleRunManualScan() {
+    const rawList = scannerStocks.length > 0 ? scannerStocks : savedWatchlist;
+    const targetStocks = rawList.map((t) => normalizeDisplayTicker(t, scannerMarket)).filter(Boolean);
+    if (targetStocks.length === 0) {
+      setWarning("Select at least one stock in Scanner & Watchlist before running a manual scan.");
       return;
     }
+
     setError(null);
     setWarning(null);
     setNotice(null);
     setAdminExecutions(null);
-    setLoading(true);
+    setScanning(true);
     try {
       const res = await api.runUserScan({
-        tickers: scannerStocks,
+        tickers: targetStocks,
         strategy_id: selectedStrategy ? selectedStrategy.StrategyID : null,
-        auto_execute: executeOrders,
+        auto_execute: false,
         quantity: 1,
         variety: "AMO",
         market: scannerMarket,
-        save_watchlist: true,
+        save_watchlist: scannerStocks.length > 0,
       });
       setScanOutput(res);
       if (res.watchlist && res.watchlist.length > 0) {
-        setSavedWatchlist(res.watchlist);
-      } else {
-        setSavedWatchlist(scannerStocks);
+        const cleanWl = res.watchlist.map((t) => normalizeDisplayTicker(t, res.market || scannerMarket));
+        setSavedWatchlist(cleanWl);
+        setScannerStocks(cleanWl);
+      } else if (scannerStocks.length > 0) {
+        setSavedWatchlist(targetStocks);
       }
-      if (executeOrders) {
-        const placedCount = res.executions.filter((e) => e.executed).length;
-        setNotice(
-          `Automated trade run finished (${res.mode} mode): ${placedCount} order(s) placed across ${res.evaluated.length} watchlist stock(s).`
-        );
-      } else {
-        setNotice(
-          `Watchlist saved (${scannerStocks.length} stock(s)) & scanned: ${res.buy_candidates.length} met entry, ${res.sell_candidates.length} met exit.`
-        );
-      }
-      await refreshAll(true);
+      const outcome = summarizeScanOutcome(res, targetStocks, "Manual scan (read-only preview)");
+      await refreshAll(true, true);
+      if (outcome.errorMsg) setError(outcome.errorMsg);
+      if (outcome.warningMsg) setWarning(outcome.warningMsg);
+      if (outcome.noticeMsg) setNotice(outcome.noticeMsg);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 404) {
-        try {
-          const legacy = await api.runScanAndExecute({
-            tickers: scannerStocks,
-            auto_execute: executeOrders,
-            quantity: 1,
-          });
-          setScanOutput({
-            ran_at: new Date().toISOString(),
-            mode: (legacy.mode as "PAPER" | "LIVE") || autoMode,
-            market: scannerMarket,
-            watchlist: scannerStocks,
-            kite_connected: legacy.kite_connected,
-            strategies_evaluated: [{ strategy_id: null, strategy_name: "SMA(9)" }],
-            evaluated: legacy.scanned.map((s) => ({
-              strategy: "SMA(9)",
-              ticker: String(s.ticker ?? ""),
-              data_found: Boolean(s.data_found),
-              close: s.close !== undefined && s.close !== null ? Number(s.close) : null,
-              limit_price: s.close !== undefined && s.close !== null ? Number(s.close) : null,
-              buy_signal: Boolean(s.buy_signal),
-              sell_signal: false,
-              buy_reason: s.buy_signal ? "Close > SMA(9)" : "",
-              sell_reason: "",
-              reason: "",
-            })),
-            buy_candidates: legacy.buy_candidates.map((c) => ({
-              strategy: "SMA(9)",
-              ticker: String(c.ticker ?? ""),
-              data_found: true,
-              close: c.close !== undefined && c.close !== null ? Number(c.close) : null,
-              limit_price:
-                c.limit_price !== undefined && c.limit_price !== null
-                  ? Number(c.limit_price)
-                  : c.close !== undefined && c.close !== null
-                  ? Number(c.close)
-                  : null,
-              buy_signal: true,
-              sell_signal: false,
-              buy_reason: "Close > SMA(9)",
-              sell_reason: "",
-              reason: "",
-            })),
-            sell_candidates: [],
-            executions: legacy.executions.map((ex) => ({
-              ticker: String(ex.ticker ?? ""),
-              side: "BUY",
-              mode: (ex.mode as string) || autoMode,
-              executed: Boolean(ex.executed),
-              order_id: ex.order_id ? String(ex.order_id) : null,
-              reason: ex.reason ? String(ex.reason) : undefined,
-            })),
-          });
-          setWarning(
-            "Running backend lacks /api/broker/scan-now (404); executed default SMA(9) scan via /api/orchestrator/scan-and-execute instead."
-          );
-          await refreshAll(true);
-          return;
-        } catch (fallbackErr) {
-          setError(
-            `Scanner failed: ${
-              fallbackErr instanceof ApiError ? fallbackErr.message : "Unknown error"
-            }`
-          );
-          return;
-        }
-      }
-      setError(`Scanner failed: ${err instanceof ApiError ? err.message : "Unknown error"}`);
+      setError(`Manual scan failed: ${err instanceof ApiError ? err.message : "Unknown error"}`);
     } finally {
-      setLoading(false);
+      setScanning(false);
     }
   }
 
   async function handleSaveWatchlist(overrideList?: string[]) {
-    const nextList = overrideList ?? scannerStocks;
+    const rawList = overrideList ?? scannerStocks;
+    const cleanList = rawList.map((t) => normalizeDisplayTicker(t, scannerMarket)).filter(Boolean);
     setError(null);
     setWarning(null);
     setNotice(null);
-    setLoading(true);
+    setScanning(true);
     try {
       const updated = await api.updateBrokerConfig({
-        watchlist: nextList,
+        watchlist: cleanList,
         auto_trade_strategy_id: selectedStrategy ? selectedStrategy.StrategyID : null,
         auto_trade_market: scannerMarket,
       });
       setConfig(updated);
-      const saved = updated.watchlist || nextList;
+      const saved = (updated.watchlist || cleanList).map((t) =>
+        normalizeDisplayTicker(t, updated.auto_trade_market || scannerMarket)
+      );
       setSavedWatchlist(saved);
       setScannerStocks(saved);
       if (saved.length === 0) {
         setScanOutput(null);
         setNotice("Watchlist cleared.");
       } else {
-        const sig = await api.getWatchlistSignals(selectedStrategy ? selectedStrategy.StrategyID : null);
+        const sig = await api.runUserScan({
+          tickers: saved,
+          strategy_id: selectedStrategy ? selectedStrategy.StrategyID : null,
+          auto_execute: false,
+          quantity: 1,
+          variety: "AMO",
+          market: scannerMarket,
+          save_watchlist: false,
+        });
         setScanOutput(sig);
-        setNotice(
-          `Saved watchlist (${saved.length} stock(s)) and evaluated triggers: ${sig.buy_candidates.length} entry, ${sig.sell_candidates.length} exit.`
-        );
+        const outcome = summarizeScanOutcome(sig, saved, `Saved watchlist (${saved.length} stock(s)) & scanned`);
+        if (outcome.errorMsg) setError(outcome.errorMsg);
+        if (outcome.warningMsg) setWarning(outcome.warningMsg);
+        if (outcome.noticeMsg) setNotice(outcome.noticeMsg);
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to save watchlist.");
     } finally {
-      setLoading(false);
+      setScanning(false);
     }
   }
 
   async function handleStrategySelectionChange(nextId: number) {
     setSelectedStratId(nextId);
     if (savedWatchlist.length === 0) return;
+    setError(null);
+    setWarning(null);
     try {
       await api.updateBrokerConfig({ auto_trade_strategy_id: nextId });
       const sig = await api.getWatchlistSignals(nextId);
       setScanOutput(sig);
-    } catch {
-      // Non-fatal if user is previewing offline
-    }
-  }
-
-  async function handleRunScanner() {
-    await runScannerFlow(false);
-  }
-
-  async function handleAutomateTrades() {
-    if (scannerStocks.length === 0) {
-      setWarning("Select at least one stock in the Scanner before automating trades.");
-      return;
-    }
-    setError(null);
-    setWarning(null);
-    setNotice(null);
-    setLoading(true);
-    try {
-      const updated = await api.updateBrokerConfig({
-        auto_trade_enabled: true,
-        auto_trade_mode: autoMode,
-        watchlist: scannerStocks,
-        auto_trade_strategy_id: selectedStrategy ? selectedStrategy.StrategyID : null,
-        auto_trade_market: scannerMarket,
-      });
-      setConfig(updated);
-      setAutoEnabled(updated.auto_trade_enabled);
-      setAutoMode(updated.auto_trade_mode);
-      setSavedWatchlist(updated.watchlist || scannerStocks);
+      const outcome = summarizeScanOutcome(sig, savedWatchlist, "Strategy preview refreshed");
+      if (outcome.errorMsg) setError(outcome.errorMsg);
+      if (outcome.warningMsg) setWarning(outcome.warningMsg);
     } catch (err) {
-      if (!(err instanceof ApiError && err.status === 404)) {
-        setError(err instanceof ApiError ? err.message : "Failed to enable automated trading.");
-        setLoading(false);
-        return;
-      }
-    }
-    await runScannerFlow(scanAutoExec);
-  }
-
-  async function handlePauseAutomation() {
-    setError(null);
-    setNotice(null);
-    setLoading(true);
-    try {
-      const updated = await api.updateBrokerConfig({ auto_trade_enabled: false });
-      setConfig(updated);
-      setAutoEnabled(updated.auto_trade_enabled);
-      setNotice("Daily 8:40 AM automated trading paused.");
-      await refreshAll();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to pause auto-trading.");
-    } finally {
-      setLoading(false);
+      setWarning(err instanceof ApiError ? err.message : "Failed to refresh preview for selected strategy.");
     }
   }
 
   async function handleAdminScheduledScan() {
     setError(null);
+    setWarning(null);
     setNotice(null);
-    setScanOutput(null);
     setLoading(true);
     try {
       const res = await api.runScheduledScan();
       setAdminExecutions(res);
       setNotice(`Scheduled 8:40 AM scan completed (${res.users_scanned} user(s) scanned).`);
-      await refreshAll();
+      await refreshAll(true);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Scheduled scan failed.");
     } finally {
       setLoading(false);
     }
   }
+
+  const busy = loading || scanning;
+  const activeMarket = scanOutput?.market || scannerMarket;
+  const displayTickers =
+    savedWatchlist.length > 0
+      ? savedWatchlist
+      : Array.from(
+          new Set((scanOutput?.evaluated || []).map((e) => normalizeDisplayTicker(e.ticker, activeMarket)))
+        );
 
   return (
     <div className="app-shell">
@@ -634,7 +684,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                     <button
                       type="button"
                       className="btn btn-danger btn-sm"
-                      disabled={loading}
+                      disabled={busy}
                       onClick={handleDeleteStrategy}
                     >
                       <TrashIcon size={13} />
@@ -647,7 +697,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
           )}
         </div>
 
-        {/* --- SCANNER --- */}
+        {/* --- SCANNER & WATCHLIST --- */}
         <div className="sidebar-section">
           <h2 className="sidebar-section-header">
             <SearchIcon size={14} />
@@ -678,7 +728,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
             placeholder={
               scannerMarket === "US"
                 ? "Enter US stocks (e.g. AAPL, NVDA, MSFT)..."
-                : "Search NSE stocks (e.g. TCS, RELIANCE, INFY)..."
+                : "Search NSE stocks (e.g. TCS, RELIANCE, DMART)..."
             }
             market={scannerMarket}
             showCountCaption={true}
@@ -688,51 +738,32 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
             type="button"
             className="btn btn-full"
             style={{ marginBottom: 8 }}
-            disabled={loading}
+            disabled={busy}
             onClick={() => void handleSaveWatchlist()}
           >
             <SaveIcon size={14} />
-            <span>{loading ? "Saving..." : "Save Watchlist"}</span>
+            <span>{scanning ? "Saving..." : "Save Watchlist"}</span>
           </button>
-
-          <button
-            type="button"
-            className="btn btn-full"
-            style={{ marginBottom: 8 }}
-            disabled={loading}
-            onClick={handleRunScanner}
-          >
-            <SearchIcon size={14} />
-            <span>{loading ? "Scanning..." : "Run Scanner"}</span>
-          </button>
-
-          <div className="field">
-            <label className="st-checkbox-item">
-              <input
-                type="checkbox"
-                checked={scanAutoExec}
-                onChange={(e) => setScanAutoExec(e.target.checked)}
-              />
-              Auto-place Limit AMO ({autoMode} mode)
-            </label>
-          </div>
 
           <button
             type="button"
             className="btn btn-primary btn-full"
-            disabled={loading}
-            onClick={handleAutomateTrades}
+            disabled={busy}
+            onClick={() => void handleRunManualScan()}
           >
-            <ZapIcon size={14} />
-            <span>{loading ? "Automating..." : "Automate My Trades"}</span>
+            <SearchIcon size={14} />
+            <span>{scanning ? "Scanning..." : "Run Manual Scan"}</span>
           </button>
+          <div className="st-caption" style={{ marginTop: 6, marginBottom: 0 }}>
+            Read-only rule preview available 24/7 — never places orders.
+          </div>
 
           {currentUser.Role.toLowerCase() === "admin" && (
             <button
               type="button"
               className="btn btn-full"
-              style={{ marginTop: 8 }}
-              disabled={loading}
+              style={{ marginTop: 10 }}
+              disabled={busy}
               onClick={handleAdminScheduledScan}
             >
               <ZapIcon size={14} />
@@ -748,13 +779,13 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
             <span>Broker Integration</span>
           </h2>
           <div className="st-caption" style={{ marginBottom: 8 }}>
-            Authenticate with Zerodha Kite to place orders.
+            Optional: Connect Zerodha Kite to unlock LIVE 08:40 AM auto-trading.
           </div>
 
           {connected ? (
             <div className="st-alert st-alert-ok" style={{ fontSize: "0.81rem", marginBottom: 8 }}>
               <CheckCircleIcon size={15} className="st-alert-icon" />
-              <div className="st-alert-content">Kite is connected and ready for trading!</div>
+              <div className="st-alert-content">Kite daily session is connected.</div>
             </div>
           ) : (
             <>
@@ -773,8 +804,8 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                 </div>
               ) : (
                 loginUrlWarn && (
-                  <div className="st-alert st-alert-warn" style={{ fontSize: "0.78rem" }}>
-                    <AlertTriangleIcon size={14} className="st-alert-icon" />
+                  <div className="st-alert" style={{ fontSize: "0.78rem" }}>
+                    <InfoIcon size={14} className="st-alert-icon" />
                     <div className="st-alert-content">{loginUrlWarn}</div>
                   </div>
                 )
@@ -789,7 +820,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                   placeholder="request_token or callback URL..."
                   style={{ marginBottom: 6 }}
                 />
-                <button type="submit" className="btn btn-full" disabled={loading}>
+                <button type="submit" className="btn btn-full" disabled={busy}>
                   Connect Account
                 </button>
               </form>
@@ -805,13 +836,13 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
             >
               <span className="st-expander-title">
                 <SettingsIcon size={14} />
-                <span>8:40 AM Auto-Trade &amp; API Keys</span>
+                <span>Kite API Credentials</span>
               </span>
               {credsOpen ? <ChevronDownIcon size={15} /> : <ChevronRightIcon size={15} />}
             </button>
             {credsOpen && (
               <div className="st-expander-body" style={{ padding: 10 }}>
-                <form onSubmit={handleSaveConfig}>
+                <form onSubmit={handleSaveCredentials}>
                   <div className="field">
                     <label htmlFor="sb-kite-key">Kite API Key (write-only)</label>
                     <input
@@ -840,36 +871,14 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                       autoComplete="off"
                     />
                   </div>
-                  <div className="field">
-                    <label htmlFor="sb-auto-enabled">Scheduled 8:40 AM IST Scan</label>
-                    <select
-                      id="sb-auto-enabled"
-                      value={autoEnabled ? "true" : "false"}
-                      onChange={(e) => setAutoEnabled(e.target.value === "true")}
-                    >
-                      <option value="false">Disabled</option>
-                      <option value="true">Enabled (Mon–Fri 08:40 IST)</option>
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label htmlFor="sb-auto-mode">Execution Mode</label>
-                    <select
-                      id="sb-auto-mode"
-                      value={autoMode}
-                      onChange={(e) => setAutoMode(e.target.value as "PAPER" | "LIVE")}
-                    >
-                      <option value="PAPER">PAPER (Simulated, Zero Real Orders)</option>
-                      <option value="LIVE">LIVE (Real Zerodha Limit AMO)</option>
-                    </select>
-                  </div>
                   <div className="field-row-2">
-                    <button type="submit" className="btn btn-primary btn-sm" disabled={loading}>
-                      Save Config
+                    <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
+                      Save Keys
                     </button>
                     <button
                       type="button"
                       className="btn btn-danger btn-sm"
-                      disabled={loading}
+                      disabled={busy}
                       onClick={handleClearCredentials}
                     >
                       Clear Keys
@@ -889,18 +898,26 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
           <div>
             <h2 className="page-title">
               <SettingsIcon size={20} />
-              <span>Automate Trade Setup</span>
+              <span>Broker &amp; Auto-Trade</span>
             </h2>
             <p className="page-subtitle">
-              Save your personal watchlist, inspect daily pre-market entry/exit triggers, and automate {autoMode} AMO orders.
+              Run read-only manual scans anytime, preview entry/exit triggers, and configure optional scheduled PAPER or LIVE Limit AMO execution.
             </p>
           </div>
           <div className="row">
-            <span className={`badge ${connected ? "badge-ok" : "badge-warn"}`}>
+            <span className={`badge ${connected ? "badge-ok" : ""}`}>
               Kite Session: {connected ? "Connected" : "Not Connected"}
             </span>
-            <span className={`badge ${autoEnabled ? "badge-ok" : "badge-warn"}`}>
-              8:40 AM Auto-Trade: {autoEnabled ? `ON (${autoMode})` : "OFF"}
+            <span
+              className={`badge ${
+                scheduleTier === "LIVE"
+                  ? "badge-ok"
+                  : scheduleTier === "PAPER"
+                  ? "badge-info"
+                  : ""
+              }`}
+            >
+              Scheduled Auto-Trade: {autoEnabled ? `ON (${autoMode})` : "OFF"}
             </span>
             <span className="badge">
               Saved Watchlist: {savedWatchlist.length} stock(s)
@@ -910,35 +927,20 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                 Keys: {config.key_configured ? "Personal" : config.using_global_fallback ? "Server" : "Unset"}
               </span>
             )}
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={loading}
-              onClick={handleAutomateTrades}
-            >
-              <ZapIcon size={13} />
-              <span>{autoEnabled ? "Automate My Trades (Run Now)" : "Automate My Trades"}</span>
-            </button>
-            {autoEnabled && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={loading}
-                onClick={handlePauseAutomation}
-              >
-                Pause Auto-Trade
-              </button>
-            )}
           </div>
         </div>
 
-        <div className="st-alert st-alert-warn">
-          <AlertTriangleIcon className="st-alert-icon" />
+        {/* Calm, Neutral Status Bar */}
+        <div className="st-alert">
+          <InfoIcon className="st-alert-icon" />
           <div className="st-alert-content">
-            <strong>Pre-Market Schedule &amp; Mode:</strong> Watchlists are scanned daily (18:30 &amp; 08:15 IST) and Limit AMO orders run at <strong>08:40 AM IST</strong> in <strong>{autoMode}</strong> mode.{" "}
-            {selectedStrategy
-              ? `Active strategy: "${selectedStrategy.StrategyName}".`
-              : "No saved strategy found — falls back to SMA(9)."}
+            <strong>Manual Scan:</strong> Available anytime (read-only preview) ·{" "}
+            <strong>Scheduled Auto-Trade:</strong>{" "}
+            {autoEnabled ? `ON (${autoMode})` : "OFF"}{" "}
+            <span className="muted">
+              (Scans 18:30 &amp; 08:15 IST · Limit AMO 08:40 AM IST · Strategy:{" "}
+              {selectedStrategy ? selectedStrategy.StrategyName : "SMA(9)"})
+            </span>
           </div>
         </div>
 
@@ -973,6 +975,85 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
           </div>
         )}
 
+        {/* --- Automation Control Section (OFF / PAPER / LIVE) --- */}
+        <section className="st-section">
+          <div className="st-panel" style={{ marginBottom: 0 }}>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+              <div style={{ flex: "1 1 280px" }}>
+                <div className="row" style={{ gap: 8, marginBottom: 4 }}>
+                  <ZapIcon size={16} />
+                  <strong style={{ fontSize: "0.98rem" }}>Auto-Trade Schedule</strong>
+                  <span
+                    className={`badge ${
+                      scheduleTier === "LIVE"
+                        ? "badge-ok"
+                        : scheduleTier === "PAPER"
+                        ? "badge-info"
+                        : ""
+                    }`}
+                  >
+                    {scheduleTier === "OFF" ? "OFF (Default)" : `ON (${scheduleTier})`}
+                  </span>
+                </div>
+                <div className="st-caption" style={{ margin: 0 }}>
+                  {scheduleTier === "OFF" &&
+                    "Scheduled 08:40 AM IST order placement is OFF. Manual Scan remains available 24/7."}
+                  {scheduleTier === "PAPER" &&
+                    "Tier 2A active: Automated pre-market scans (18:30 & 08:15 IST) and simulated 08:40 AM IST Limit AMO + Ledger tracking."}
+                  {scheduleTier === "LIVE" &&
+                    "Tier 2B active: Automated 08:40 AM IST real Zerodha Limit AMO orders using your personal Kite session."}
+                </div>
+              </div>
+
+              <div style={{ flex: "0 1 420px", minWidth: 260 }}>
+                <div className="segmented-control" role="group" aria-label="Auto-Trade Schedule">
+                  <button
+                    type="button"
+                    className={`segmented-btn ${scheduleTier === "OFF" ? "active" : ""}`}
+                    disabled={busy}
+                    onClick={() => void handleScheduleChange("OFF")}
+                  >
+                    <span>OFF</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${scheduleTier === "PAPER" ? "active" : ""}`}
+                    disabled={busy}
+                    onClick={() => void handleScheduleChange("PAPER")}
+                  >
+                    <span>PAPER</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${scheduleTier === "LIVE" ? "active" : ""}`}
+                    disabled={busy || !liveEligible}
+                    title={
+                      liveEligible
+                        ? "Enable LIVE real-money Limit AMO automation"
+                        : "Locked: save personal Kite API keys and exchange daily request_token first"
+                    }
+                    onClick={() => void handleScheduleChange("LIVE")}
+                  >
+                    {!liveEligible && <LockIcon size={12} />}
+                    <span>LIVE</span>
+                  </button>
+                </div>
+
+                {!liveEligible && (
+                  <div className="st-caption" style={{ marginTop: 6, marginBottom: 0 }}>
+                    <LockIcon size={11} />{" "}
+                    {!hasPersonalCredentials
+                      ? "LIVE locked: Save your personal Kite API Key & Secret in Broker Integration and connect a daily session."
+                      : !hasActiveSession
+                      ? "LIVE locked: Login to Kite and exchange today's request_token in Broker Integration to unlock."
+                      : "LIVE locked: Reconnect your Kite session to unlock."}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* --- 1. Unified Saved Watchlist Table (Always Visible) --- */}
         <section className="st-section">
           <div className="st-panel">
@@ -981,39 +1062,26 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                 <h3 className="page-title" style={{ margin: 0, fontSize: "1.05rem" }}>
                   <ActivityIcon size={17} />
                   <span>My Saved Watchlist</span>
-                  <span className="badge">{savedWatchlist.length} Stocks</span>
+                  <span className="badge">{displayTickers.length} Stocks</span>
                 </h3>
                 <div className="st-caption" style={{ marginTop: 2 }}>
                   {scanOutput?.ran_at
                     ? `Last scanned: ${new Date(scanOutput.ran_at).toLocaleString()} · Strategy: ${
                         selectedStrategy ? selectedStrategy.StrategyName : "SMA(9)"
-                      } · Market: ${scanOutput.market || scannerMarket}`
+                      } · Market: ${activeMarket}`
                     : config?.last_watchlist_scan_at
                     ? `Last daily scan: ${new Date(config.last_watchlist_scan_at).toLocaleString()}`
-                    : "Your saved watchlist is monitored daily for pre-market AMO entry & exit triggers."}
+                    : "Save your watchlist or click Run Manual Scan to preview entry/exit signals."}
                 </div>
-              </div>
-              <div className="row">
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={loading || savedWatchlist.length === 0}
-                  onClick={() =>
-                    void runScannerFlow(false)
-                  }
-                >
-                  <RefreshIcon size={13} />
-                  <span>Scan Watchlist Now</span>
-                </button>
               </div>
             </div>
 
-            {savedWatchlist.length === 0 && (!scanOutput || scanOutput.evaluated.length === 0) ? (
+            {displayTickers.length === 0 ? (
               <div className="st-alert st-alert-info" style={{ marginBottom: 0 }}>
                 <InfoIcon className="st-alert-icon" />
                 <div className="st-alert-content">
                   Your watchlist is empty. Select stocks in the <strong>Scanner &amp; Watchlist</strong>{" "}
-                  sidebar and click <strong>Save Watchlist</strong> or <strong>Run Scanner</strong>.
+                  sidebar and click <strong>Save Watchlist</strong> or <strong>Run Manual Scan</strong>.
                 </div>
               </div>
             ) : (
@@ -1031,66 +1099,109 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {(savedWatchlist.length > 0
-                      ? savedWatchlist
-                      : (scanOutput?.evaluated || []).map((e) => e.ticker)
-                    ).map((sym) => {
-                      const item = scanOutput?.evaluated.find((e) => e.ticker === sym) || null;
-                      const isBuy = Boolean(item?.buy_signal);
-                      const isSell = Boolean(item?.sell_signal);
+                    {displayTickers.map((sym) => {
+                      const cleanSym = normalizeDisplayTicker(sym, activeMarket);
+                      const item =
+                        scanOutput?.evaluated.find(
+                          (e) => normalizeDisplayTicker(e.ticker, activeMarket) === cleanSym
+                        ) || null;
+                      const hasError = Boolean(item && (!item.data_found || item.error));
+                      const entryMet = Boolean(item && !hasError && (item.entry_met ?? item.buy_signal));
+                      const exitMet = Boolean(item && !hasError && (item.exit_met ?? item.sell_signal));
                       const isHeld = Boolean(item?.has_open_position);
+
                       let amoBadgeClass = "";
                       let amoLabel = "Watching";
-                      if (item && !item.data_found) {
-                        amoBadgeClass = "badge-warn";
-                        amoLabel = "No Market Data";
-                      } else if (isBuy && !isHeld) {
-                        amoBadgeClass = "badge-ok";
-                        amoLabel = `BUY AMO @ ${item?.limit_price?.toFixed(2) ?? "-"}`;
-                      } else if (isSell && isHeld) {
+                      if (hasError) {
                         amoBadgeClass = "badge-err";
-                        amoLabel = `SELL AMO @ ${item?.close?.toFixed(2) ?? "-"}`;
-                      } else if (isBuy && isHeld) {
+                        amoLabel = "Error";
+                      } else if (entryMet && !isHeld) {
+                        amoBadgeClass = "badge-ok";
+                        amoLabel = "BUY AMO Ready";
+                      } else if (exitMet && isHeld) {
+                        amoBadgeClass = "badge-err";
+                        amoLabel = "SELL AMO Ready";
+                      } else if (entryMet && isHeld) {
                         amoBadgeClass = "badge-info";
                         amoLabel = "Already Holding";
-                      } else if (isSell && !isHeld) {
+                      } else if (exitMet && !isHeld) {
                         amoBadgeClass = "badge-warn";
-                        amoLabel = "Exit Met (Not Holding)";
+                        amoLabel = "SELL Ready";
                       } else if (isHeld) {
                         amoBadgeClass = "badge-info";
                         amoLabel = "Holding";
                       }
 
+                      const entryBadgeText = hasError
+                        ? "Error"
+                        : entryMet
+                        ? "BUY Ready"
+                        : item
+                        ? "Not Met"
+                        : "Pending";
+
+                      const exitBadgeText = hasError
+                        ? "Error"
+                        : exitMet
+                        ? "SELL Ready"
+                        : item
+                        ? "Not Met"
+                        : "Pending";
+
                       return (
-                        <tr key={`wl-${sym}`}>
+                        <tr key={`wl-${cleanSym}`}>
                           <td>
-                            <strong className="mono">{sym}</strong>
+                            <strong className="mono">{cleanSym}</strong>
                           </td>
                           <td>{item?.signal_date || "-"}</td>
-                          <td>{item?.close !== null && item?.close !== undefined ? item.close.toFixed(2) : "-"}</td>
+                          <td>{formatMarketPrice(item?.close, activeMarket)}</td>
                           <td>
-                            <span className={`badge ${isBuy ? "badge-ok" : ""}`}>
-                              {isBuy ? "Met" : item ? "No" : "Pending"}
+                            <span
+                              className={`badge ${
+                                hasError ? "badge-warn" : entryMet ? "badge-ok" : ""
+                              }`}
+                            >
+                              {entryBadgeText}
                             </span>
                           </td>
                           <td>
-                            <span className={`badge ${isSell ? "badge-warn" : ""}`}>
-                              {isSell ? "Met" : item ? "No" : "Pending"}
+                            <span
+                              className={`badge ${
+                                hasError ? "badge-warn" : exitMet ? "badge-warn" : ""
+                              }`}
+                            >
+                              {exitBadgeText}
                             </span>
                           </td>
                           <td>
                             <span className={`badge ${amoBadgeClass}`}>{amoLabel}</span>
+                            {hasError && (item?.error || item?.reason) && (
+                              <div
+                                className="st-caption"
+                                style={{
+                                  color: "var(--negative)",
+                                  whiteSpace: "normal",
+                                  maxWidth: 260,
+                                  marginTop: 4,
+                                  marginBottom: 0,
+                                }}
+                              >
+                                {item?.error || item?.reason}
+                              </div>
+                            )}
                           </td>
                           <td>
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
-                              title={`Remove ${sym} from watchlist`}
-                              aria-label={`Remove ${sym} from watchlist`}
-                              disabled={loading}
+                              title={`Remove ${cleanSym} from watchlist`}
+                              aria-label={`Remove ${cleanSym} from watchlist`}
+                              disabled={busy}
                               onClick={() =>
                                 void handleSaveWatchlist(
-                                  savedWatchlist.filter((t) => t !== sym)
+                                  savedWatchlist.filter(
+                                    (t) => normalizeDisplayTicker(t, activeMarket) !== cleanSym
+                                  )
                                 )
                               }
                             >
@@ -1126,7 +1237,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                 <div className="st-alert st-alert-info" style={{ marginBottom: 0 }}>
                   <InfoIcon className="st-alert-icon" />
                   <div className="st-alert-content">
-                    Save your watchlist or click <strong>Run Scanner</strong> to see stocks ready for pre-market BUY AMO orders.
+                    Save your watchlist or click <strong>Run Manual Scan</strong> to see stocks ready for pre-market BUY AMO orders.
                   </div>
                 </div>
               ) : scanOutput.buy_candidates.length === 0 ? (
@@ -1143,34 +1254,26 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                       <tr>
                         <th>Ticker</th>
                         <th>Signal Date</th>
-                        <th>Close</th>
                         <th>AMO Limit Price</th>
-                        <th>Matched Entry Rule</th>
                         <th>Pre-Market Status</th>
                       </tr>
                     </thead>
                     <tbody>
                       {scanOutput.buy_candidates.map((cand) => {
-                        const alreadyHolding = Boolean(cand.has_open_position);
+                        const cleanCand = normalizeDisplayTicker(cand.ticker, activeMarket);
                         return (
-                          <tr key={`entry-${cand.ticker}-${cand.strategy}`}>
+                          <tr key={`entry-${cleanCand}-${cand.strategy}`}>
                             <td>
-                              <strong className="mono">{cand.ticker}</strong>
+                              <strong className="mono">{cleanCand}</strong>
                             </td>
                             <td>{cand.signal_date || "-"}</td>
-                            <td>{cand.close !== null ? cand.close.toFixed(2) : "-"}</td>
                             <td>
                               <strong>
-                                {cand.limit_price !== null ? cand.limit_price.toFixed(2) : "-"}
+                                {formatMarketPrice(cand.limit_price ?? cand.close, activeMarket)}
                               </strong>
                             </td>
-                            <td className="muted" style={{ whiteSpace: "normal", minWidth: 160 }}>
-                              {cand.buy_reason || cand.reason || cand.strategy}
-                            </td>
                             <td>
-                              <span className={`badge ${alreadyHolding ? "badge-info" : "badge-ok"}`}>
-                                {alreadyHolding ? "Already Holding" : "Ready for BUY AMO"}
-                              </span>
+                              <span className="badge badge-ok">BUY Ready</span>
                             </td>
                           </tr>
                         );
@@ -1197,7 +1300,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                 <div className="st-alert st-alert-info" style={{ marginBottom: 0 }}>
                   <InfoIcon className="st-alert-icon" />
                   <div className="st-alert-content">
-                    Save your watchlist or click <strong>Run Scanner</strong> to see stocks ready for pre-market SELL AMO orders.
+                    Save your watchlist or click <strong>Run Manual Scan</strong> to see stocks ready for pre-market SELL AMO orders.
                   </div>
                 </div>
               ) : scanOutput.sell_candidates.length === 0 ? (
@@ -1214,33 +1317,28 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                       <tr>
                         <th>Ticker</th>
                         <th>Signal Date</th>
-                        <th>Close</th>
-                        <th>Entry Price</th>
-                        <th>Matched Exit Rule</th>
+                        <th>AMO Limit Price</th>
                         <th>Pre-Market Status</th>
                       </tr>
                     </thead>
                     <tbody>
                       {scanOutput.sell_candidates.map((cand) => {
                         const isHeld = Boolean(cand.has_open_position);
+                        const cleanCand = normalizeDisplayTicker(cand.ticker, activeMarket);
                         return (
-                          <tr key={`exit-${cand.ticker}-${cand.strategy}`}>
+                          <tr key={`exit-${cleanCand}-${cand.strategy}`}>
                             <td>
-                              <strong className="mono">{cand.ticker}</strong>
+                              <strong className="mono">{cleanCand}</strong>
                             </td>
                             <td>{cand.signal_date || "-"}</td>
-                            <td>{cand.close !== null ? cand.close.toFixed(2) : "-"}</td>
                             <td>
-                              {cand.entry_price !== null && cand.entry_price !== undefined
-                                ? cand.entry_price.toFixed(2)
-                                : "-"}
-                            </td>
-                            <td className="muted" style={{ whiteSpace: "normal", minWidth: 160 }}>
-                              {cand.sell_reason || cand.reason || cand.strategy}
+                              <strong>
+                                {formatMarketPrice(cand.limit_price ?? cand.close, activeMarket)}
+                              </strong>
                             </td>
                             <td>
-                              <span className={`badge ${isHeld ? "badge-err" : ""}`}>
-                                {isHeld ? "Ready for SELL AMO" : "Not Holding"}
+                              <span className={`badge ${isHeld ? "badge-err" : "badge-warn"}`}>
+                                SELL Ready
                               </span>
                             </td>
                           </tr>
@@ -1253,17 +1351,20 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
             </div>
           </div>
 
-          {/* Execution Receipts (when Automate My Trades placed/attempted orders) */}
           {scanOutput &&
+            scanOutput.auto_executed &&
             scanOutput.executions.some(
-              (ex) => ex.executed || (ex.reason && ex.reason !== "Dry-run scan only")
+              (ex) => Boolean(ex.ticker) && (ex.executed || (ex.reason && ex.reason !== "Dry-run scan only"))
             ) && (
               <div style={{ marginTop: 12 }}>
                 <h4 style={{ margin: "0 0 8px", fontSize: "0.95rem" }}>
                   Automated Order Executions ({scanOutput.mode} Mode)
                 </h4>
                 {scanOutput.executions
-                  .filter((ex) => ex.executed || (ex.reason && ex.reason !== "Dry-run scan only"))
+                  .filter(
+                    (ex) =>
+                      Boolean(ex.ticker) && (ex.executed || (ex.reason && ex.reason !== "Dry-run scan only"))
+                  )
                   .map((exec, idx) => (
                     <div
                       key={`exec-${exec.ticker}-${exec.side}-${idx}`}
@@ -1272,7 +1373,8 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                     >
                       <ZapIcon className="st-alert-icon" />
                       <div className="st-alert-content">
-                        <strong className="mono">{exec.ticker}</strong> ({exec.side}):{" "}
+                        <strong className="mono">{exec.ticker}</strong>
+                        {exec.side ? ` (${exec.side})` : ""}:{" "}
                         {exec.executed
                           ? `Order placed (${exec.mode})! Order ID: ${exec.order_id}`
                           : `Skipped: ${exec.reason || "Not eligible"}`}
@@ -1348,8 +1450,8 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
             <button
               type="button"
               className="btn btn-sm"
-              disabled={loading}
-              onClick={() => void refreshAll()}
+              disabled={busy}
+              onClick={() => void refreshAll(true)}
             >
               <RefreshIcon size={13} />
               <span>Refresh</span>
