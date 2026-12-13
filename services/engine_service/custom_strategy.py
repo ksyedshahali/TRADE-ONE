@@ -1,216 +1,16 @@
-import datetime
-import re
-from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
 import pandas as pd
 
-_ARM_LIMIT_RE = re.compile(
-    r"^arm\s+limit\s+order\s*\(\s*(\d+(?:\.\d+)?)\s*%?\s*zone\s*\)\s*tomorrow$",
-    re.IGNORECASE,
+from shared.rule_parser import (
+    Comparison,
+    Operand,
+    RuleBranch,
+    parse_rule_expression,
+    rules_use_listing_month,
+    validate_custom_rules,
 )
-_LOCK_PROFIT_RE = re.compile(
-    r"^lock\s+ticker\s+on\s+(\d+(?:\.\d+)?)\s*%?\s*profit$",
-    re.IGNORECASE,
-)
-_SAFE_RULE_CHARS_RE = re.compile(r"^[A-Za-z0-9\s()><=_%.,+\-]+$")
-
-_COMPARATOR_PATTERNS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"\bis\s+greater\s+than\s+or\s+equal\s+to\s*(?:\(\s*>=\s*\))?", re.IGNORECASE), ">="),
-    (re.compile(r"\bis\s+less\s+than\s+or\s+equal\s+to\s*(?:\(\s*<=\s*\))?", re.IGNORECASE), "<="),
-    (re.compile(r"\bis\s+greater\s+than\s*(?:\(\s*>\s*\))?", re.IGNORECASE), ">"),
-    (re.compile(r"\bis\s+less\s+than\s*(?:\(\s*<\s*\))?", re.IGNORECASE), "<"),
-    (re.compile(r"\bgreater\s+than\s+or\s+equal\s+to\b", re.IGNORECASE), ">="),
-    (re.compile(r"\bless\s+than\s+or\s+equal\s+to\b", re.IGNORECASE), "<="),
-    (re.compile(r"\bgreater\s+than\b", re.IGNORECASE), ">"),
-    (re.compile(r"\bless\s+than\b", re.IGNORECASE), "<"),
-    (re.compile(r"\bcrosses\s+above\b", re.IGNORECASE), "crosses_above"),
-    (re.compile(r"\bcrosses\s+below\b", re.IGNORECASE), "crosses_below"),
-    (re.compile(r"\bequals\s*(?:\(\s*={1,2}\s*\))?", re.IGNORECASE), "=="),
-    (re.compile(r">="), ">="),
-    (re.compile(r"<="), "<="),
-    (re.compile(r"=="), "=="),
-    (re.compile(r">"), ">"),
-    (re.compile(r"<"), "<"),
-    (re.compile(r"="), "=="),
-]
-
-_INDICATOR_RE = re.compile(
-    r"^(sma|ema|rsi|atr|high|low|bb_upper|bb_lower)\s*(?:\(\s*(\d+)\s*\)|_(\d+))$",
-    re.IGNORECASE,
-)
-_NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?%?$")
-
-_FIELD_ALIASES = {
-    "open": "Open",
-    "high": "High",
-    "low": "Low",
-    "close": "Close",
-    "price": "Close",
-    "volume": "Volume",
-    "listing month high": "Listing_Month_High",
-    "listing_month_high": "Listing_Month_High",
-    "macd_line": "MACD_Line",
-    "macd_signal": "MACD_Signal",
-    "macd_hist": "MACD_Hist",
-    "profit %": "PROFIT_PCT",
-    "profit%": "PROFIT_PCT",
-    "profit pct": "PROFIT_PCT",
-    "profit": "PROFIT_PCT",
-    "loss %": "LOSS_PCT",
-    "loss%": "LOSS_PCT",
-    "loss pct": "LOSS_PCT",
-    "loss": "LOSS_PCT",
-    "days in trade": "DAYS_IN_TRADE",
-    "days_in_trade": "DAYS_IN_TRADE",
-}
-
-
-@dataclass
-class Operand:
-    kind: str  # "column", "number", "profit_pct", "loss_pct", "days_in_trade"
-    col_name: Optional[str] = None
-    value: Optional[float] = None
-    indicator: Optional[tuple[str, int]] = None
-    raw: str = ""
-
-
-@dataclass
-class Comparison:
-    left: Operand
-    op: str
-    right: Operand
-    raw: str
-
-
-@dataclass
-class RuleBranch:
-    comparisons: list[Comparison] = field(default_factory=list)
-    limit_zone_pct: Optional[float] = None
-    lock_profit_pct: Optional[float] = None
-    raw: str = ""
-
-
-def _parse_operand(text: str) -> Operand:
-    cleaned = text.strip()
-    if not cleaned:
-        raise ValueError("Missing metric or value in condition.")
-
-    if _NUMBER_RE.match(cleaned):
-        return Operand(kind="number", value=float(cleaned.rstrip("%")), raw=cleaned)
-
-    norm = re.sub(r"\s+", " ", cleaned.lower())
-    if norm in _FIELD_ALIASES:
-        mapped = _FIELD_ALIASES[norm]
-        if mapped == "PROFIT_PCT":
-            return Operand(kind="profit_pct", raw=cleaned)
-        if mapped == "LOSS_PCT":
-            return Operand(kind="loss_pct", raw=cleaned)
-        if mapped == "DAYS_IN_TRADE":
-            return Operand(kind="days_in_trade", raw=cleaned)
-        return Operand(kind="column", col_name=mapped, raw=cleaned)
-
-    ind_match = _INDICATOR_RE.match(cleaned)
-    if ind_match:
-        ind_type = ind_match.group(1).upper()
-        window = int(ind_match.group(2) or ind_match.group(3))
-        if window < 2 or window > 500:
-            raise ValueError(f"Indicator window out of range (2-500): {cleaned}")
-        return Operand(
-            kind="column",
-            col_name=f"{ind_type}_{window}",
-            indicator=(ind_type, window),
-            raw=cleaned,
-        )
-
-    raise ValueError(
-        f"Unknown metric '{cleaned}'. Supported: Open, High, Low, Close, Volume, Listing Month High, "
-        "SMA(N), EMA(N), RSI(N), ATR(N), BB_Upper(N), BB_Lower(N), MACD_Line, MACD_Signal, MACD_Hist, "
-        "High(N), Low(N), Profit %, Loss %, Days in Trade, or a number."
-    )
-
-
-def _parse_comparison(clause: str) -> Comparison:
-    for pattern, op in _COMPARATOR_PATTERNS:
-        match = pattern.search(clause)
-        if match:
-            left_str = clause[: match.start()].strip()
-            right_str = clause[match.end() :].strip()
-            return Comparison(
-                left=_parse_operand(left_str),
-                op=op,
-                right=_parse_operand(right_str),
-                raw=clause.strip(),
-            )
-    raise ValueError(
-        f"Could not parse condition '{clause}'. Expected a comparator like "
-        "'Is Greater Than (>)', 'Is Less Than (<)', 'Crosses Above', or 'Crosses Below'."
-    )
-
-
-def parse_rule_expression(expr: str, side: str) -> list[RuleBranch]:
-    """Parses plain-English rules into OR-branches of AND-clauses (AND binds tighter than OR). Zero eval()."""
-    if not expr or not expr.strip():
-        raise ValueError(f"{side.upper()} strategy cannot be empty.")
-
-    if len(expr) > 1000:
-        raise ValueError(f"{side.upper()} strategy exceeds maximum length of 1000 characters.")
-    if not _SAFE_RULE_CHARS_RE.match(expr):
-        raise ValueError(
-            f"{side.upper()} strategy contains unsupported characters. "
-            "Only letters, numbers, spaces, and ( ) > < = _ % . + - are allowed."
-        )
-
-    branches: list[RuleBranch] = []
-    for or_part in re.split(r"\bOR\b", expr.strip(), flags=re.IGNORECASE):
-        or_part = or_part.strip()
-        if not or_part:
-            continue
-
-        branch = RuleBranch(raw=or_part)
-        for atom in re.split(r"\bAND\b", or_part, flags=re.IGNORECASE):
-            atom = atom.strip()
-            if not atom:
-                continue
-
-            arm_match = _ARM_LIMIT_RE.match(atom)
-            if arm_match:
-                if side != "buy":
-                    raise ValueError("'Arm Limit Order' can only be used in the BUY strategy.")
-                branch.limit_zone_pct = float(arm_match.group(1))
-                continue
-
-            lock_match = _LOCK_PROFIT_RE.match(atom)
-            if lock_match:
-                if side != "sell":
-                    raise ValueError("'Lock Ticker on X% Profit' can only be used in the SELL strategy.")
-                branch.lock_profit_pct = float(lock_match.group(1))
-                continue
-
-            branch.comparisons.append(_parse_comparison(atom))
-
-        if side == "buy" and not branch.comparisons:
-            raise ValueError(
-                f"BUY branch '{or_part}' needs at least one condition (e.g., Close Is Greater Than (>) Listing Month High)."
-            )
-        if side == "sell" and not branch.comparisons and branch.lock_profit_pct is None:
-            raise ValueError(f"SELL branch '{or_part}' has no valid condition.")
-
-        branches.append(branch)
-
-    if not branches:
-        raise ValueError(f"{side.upper()} strategy has no valid conditions.")
-    return branches
-
-
-def validate_custom_rules(buy_rule: Optional[str], sell_rule: Optional[str]) -> tuple[list[RuleBranch], list[RuleBranch]]:
-    return parse_rule_expression(buy_rule or "", "buy"), parse_rule_expression(sell_rule or "", "sell")
-
-
-def rules_use_listing_month(buy_rule: Optional[str], sell_rule: Optional[str]) -> bool:
-    combined = f"{buy_rule or ''} {sell_rule or ''}".lower()
-    return "listing month high" in combined or "listing_month_high" in combined
 
 
 def _compute_rsi(series: pd.Series, window: int) -> pd.Series:
@@ -257,6 +57,15 @@ def _apply_required_indicators(df_full: pd.DataFrame, branches: list[RuleBranch]
         mask = (idx_ts.month == first_ts.month) & (idx_ts.year == first_ts.year)
         result["Listing_Month_High"] = float(result.loc[mask, "High"].max())
 
+    if "Prev_Close" in needed_cols:
+        result["Prev_Close"] = result["Close"].shift(1)
+    if "Prev_High" in needed_cols:
+        result["Prev_High"] = result["High"].shift(1)
+    if "Prev_Low" in needed_cols:
+        result["Prev_Low"] = result["Low"].shift(1)
+    if "Prev_Volume" in needed_cols:
+        result["Prev_Volume"] = result["Volume"].shift(1)
+
     if needed_cols & {"MACD_Line", "MACD_Signal", "MACD_Hist"}:
         ema12 = result["Close"].ewm(span=12, adjust=False).mean()
         ema26 = result["Close"].ewm(span=26, adjust=False).mean()
@@ -280,6 +89,8 @@ def _apply_required_indicators(df_full: pd.DataFrame, branches: list[RuleBranch]
             result[col] = result["High"].rolling(window=window).max()
         elif ind_type == "LOW":
             result[col] = result["Low"].rolling(window=window).min()
+        elif ind_type == "VOLUME_SMA":
+            result[col] = result["Volume"].rolling(window=window).mean()
         elif ind_type in {"BB_UPPER", "BB_LOWER"}:
             mid = result["Close"].rolling(window=window).mean()
             std = result["Close"].rolling(window=window).std()
@@ -310,7 +121,15 @@ def evaluate_latest_custom_signals(
 
     df = _apply_required_indicators(df_full, buy_branches + sell_branches)
     if df.empty:
-        return {"buy_signal": False, "sell_signal": False, "limit_price": None, "reason": "No market data"}
+        return {
+            "buy_signal": False,
+            "sell_signal": False,
+            "limit_price": None,
+            "signal_date": None,
+            "buy_reason": "",
+            "sell_reason": "",
+            "reason": "No market data",
+        }
 
     curr_row = df.iloc[-1]
     curr_date = df.index[-1]
@@ -319,10 +138,13 @@ def evaluate_latest_custom_signals(
 
     close_p = float(curr_row["Close"])
     high_p = float(curr_row["High"])
+    signal_date = _fmt_dt(curr_date, False)
 
     buy_signal = False
     sell_signal = False
     limit_price: Optional[float] = round(close_p, 2)
+    buy_reason = ""
+    sell_reason = ""
     reasons: list[str] = []
 
     for branch in buy_branches:
@@ -335,6 +157,7 @@ def evaluate_latest_custom_signals(
                     else close_p
                 )
                 limit_price = round(ref_price * (1.0 + branch.limit_zone_pct / 100.0), 2)
+            buy_reason = branch.raw
             reasons.append(f"BUY: {branch.raw}")
             break
 
@@ -349,13 +172,15 @@ def evaluate_latest_custom_signals(
                 )
                 if hit_target and other_ok:
                     sell_signal = True
-                    reasons.append(f"SELL: Lock Ticker on {branch.lock_profit_pct:g}% Profit")
+                    sell_reason = f"Lock Ticker on {branch.lock_profit_pct:g}% Profit"
+                    reasons.append(f"SELL: {sell_reason}")
                     break
         elif branch.comparisons and all(
             _eval_comparison(c, curr_row, prev_row, entry_price, entry_date, curr_date, prev_date)
             for c in branch.comparisons
         ):
             sell_signal = True
+            sell_reason = branch.raw
             reasons.append(f"SELL: {branch.raw}")
             break
 
@@ -363,6 +188,9 @@ def evaluate_latest_custom_signals(
         "buy_signal": buy_signal,
         "sell_signal": sell_signal,
         "limit_price": limit_price,
+        "signal_date": signal_date,
+        "buy_reason": buy_reason,
+        "sell_reason": sell_reason,
         "reason": "; ".join(reasons) if reasons else "No signal",
     }
 
@@ -424,6 +252,8 @@ def _eval_comparison(
         return curr_l <= curr_r
     if comp.op == "==":
         return abs(curr_l - curr_r) < 1e-9
+    if comp.op == "!=":
+        return abs(curr_l - curr_r) >= 1e-9
 
     if prev_row is None:
         return False
@@ -460,6 +290,8 @@ def run_custom_strategy_backtest(
     buy_rule: str,
     sell_rule: str,
     is_intraday: bool = False,
+    initial_prev_row: Optional[pd.Series] = None,
+    initial_prev_date=None,
 ) -> dict:
     """Executes parsed custom BUY/SELL strategies and returns trades + per-ticker metrics."""
     buy_branches, sell_branches = validate_custom_rules(buy_rule, sell_rule)
@@ -478,8 +310,8 @@ def run_custom_strategy_backtest(
     rows = [df.iloc[i] for i in range(len(df))]
 
     for i, (curr_date, curr_row) in enumerate(zip(dates, rows)):
-        prev_row = rows[i - 1] if i > 0 else None
-        prev_date = dates[i - 1] if i > 0 else None
+        prev_row = rows[i - 1] if i > 0 else initial_prev_row
+        prev_date = dates[i - 1] if i > 0 else initial_prev_date
         open_p = float(curr_row["Open"])
         high_p = float(curr_row["High"])
         low_p = float(curr_row["Low"])

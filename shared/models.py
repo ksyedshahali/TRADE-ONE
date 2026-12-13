@@ -25,6 +25,11 @@ class User(Base):
     KiteApiSecretEncrypted = Column(String(512), nullable=True)
     AutoTradeEnabled = Column(Boolean, default=False, nullable=True)
     AutoTradeMode = Column(String(20), default="PAPER", nullable=True)
+    AutoTradeWatchlist = Column(Text, nullable=True)
+    AutoTradeStrategyID = Column(Integer, nullable=True)
+    AutoTradeMarket = Column(String(20), default="NSE", nullable=True)
+    LastWatchlistScanAt = Column(String(40), nullable=True)
+    LastWatchlistScanJson = Column(Text, nullable=True)
     CreatedAt = Column(DateTime, default=_utcnow, nullable=False)
 
     strategies = relationship(

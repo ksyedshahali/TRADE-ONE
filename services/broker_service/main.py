@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from shared.config import get_settings
 from shared.database import check_db_connection, get_db, init_db
-from shared.models import User
+from shared.models import User, UserStrategy
 from shared.observability import attach_observability, setup_logging
 from shared.security import (
     TokenUser,
@@ -22,13 +22,19 @@ from services.broker_service.kite_client import (
     get_kite_instance,
     resolve_user_kite_credentials,
 )
-from services.broker_service.scheduler import run_scheduled_scan, start_scheduler, stop_scheduler
+from services.broker_service.scheduler import (
+    run_scheduled_scan,
+    run_user_scan,
+    start_scheduler,
+    stop_scheduler,
+)
 from services.broker_service.schemas import (
     BrokerConfigResponse,
     BrokerConfigUpdate,
     BrokerTokenRequest,
     OrderRequest,
     ScheduledScanRequest,
+    UserScanRequest,
 )
 
 logger = setup_logging("broker-service")
@@ -70,6 +76,11 @@ def _build_config_response(user: User) -> BrokerConfigResponse:
     mode = (user.AutoTradeMode or "PAPER").strip().upper()
     if mode not in ("PAPER", "LIVE"):
         mode = "PAPER"
+    market = (getattr(user, "AutoTradeMarket", None) or "NSE").strip().upper()
+    if market not in ("NSE", "BSE", "US"):
+        market = "NSE"
+    raw_wl = getattr(user, "AutoTradeWatchlist", None) or ""
+    watchlist = [p.strip().upper() for p in raw_wl.split(",") if p.strip()]
     return BrokerConfigResponse(
         key_configured=bool(user.KiteApiKeyEncrypted),
         secret_configured=bool(user.KiteApiSecretEncrypted),
@@ -77,6 +88,10 @@ def _build_config_response(user: User) -> BrokerConfigResponse:
         using_global_fallback=using_global_fallback,
         auto_trade_enabled=bool(user.AutoTradeEnabled),
         auto_trade_mode=mode,
+        watchlist=watchlist,
+        auto_trade_strategy_id=getattr(user, "AutoTradeStrategyID", None),
+        auto_trade_market=market,
+        last_watchlist_scan_at=getattr(user, "LastWatchlistScanAt", None),
     )
 
 
@@ -111,6 +126,35 @@ def update_broker_config(
         user.AutoTradeEnabled = bool(payload.auto_trade_enabled)
     if payload.auto_trade_mode is not None:
         user.AutoTradeMode = payload.auto_trade_mode
+    if payload.watchlist is not None:
+        seen_wl: set[str] = set()
+        deduped_wl: list[str] = []
+        for sym in payload.watchlist:
+            clean = sym.strip().upper()
+            if clean and clean not in seen_wl:
+                seen_wl.add(clean)
+                deduped_wl.append(clean)
+        user.AutoTradeWatchlist = ",".join(deduped_wl)
+        if not deduped_wl:
+            user.LastWatchlistScanAt = None
+            user.LastWatchlistScanJson = None
+    if payload.auto_trade_market is not None:
+        user.AutoTradeMarket = payload.auto_trade_market
+    if payload.auto_trade_strategy_id is not None:
+        owned_strat = (
+            db.query(UserStrategy)
+            .filter(
+                UserStrategy.StrategyID == payload.auto_trade_strategy_id,
+                UserStrategy.UserID == current_user.user_id,
+            )
+            .first()
+        )
+        if owned_strat is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Saved strategy #{payload.auto_trade_strategy_id} not found",
+            )
+        user.AutoTradeStrategyID = owned_strat.StrategyID
 
     if payload.request_token is not None and payload.request_token.strip():
         api_key, api_secret, _ = resolve_user_kite_credentials(user)
@@ -269,6 +313,51 @@ def get_orders(
         return kite.orders()
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Failed to fetch orders: {exc}")
+
+
+@app.post("/broker/scan-now")
+def trigger_user_scan(
+    req: UserScanRequest = Body(default_factory=UserScanRequest),
+    current_user: TokenUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    user = _get_user(current_user.user_id, db)
+    try:
+        return run_user_scan(
+            db=db,
+            user=user,
+            tickers_override=req.tickers,
+            strategy_id=req.strategy_id,
+            auto_execute=req.auto_execute,
+            quantity=req.quantity,
+            variety=req.variety,
+            market=req.market,
+            save_watchlist=req.save_watchlist,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+
+@app.get("/broker/watchlist/signals")
+def get_watchlist_signals(
+    strategy_id: Optional[int] = None,
+    current_user: TokenUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Evaluate only the authenticated user's persisted watchlist (plus open trades) without placing orders."""
+    user = _get_user(current_user.user_id, db)
+    try:
+        return run_user_scan(
+            db=db,
+            user=user,
+            tickers_override=None,
+            strategy_id=strategy_id,
+            auto_execute=False,
+            save_watchlist=False,
+            require_saved_watchlist=True,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
 
 @app.post("/broker/auto-trade/run")

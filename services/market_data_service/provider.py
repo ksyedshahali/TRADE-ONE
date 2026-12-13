@@ -10,6 +10,7 @@ from prometheus_client import Counter
 
 from shared.config import get_settings
 from shared.observability import setup_logging
+from shared.rule_parser import validate_ticker_symbol
 
 logger = setup_logging("market-data-service")
 settings = get_settings()
@@ -148,6 +149,17 @@ def _fetch_from_yfinance(
     return df[df["Volume"] > 0].dropna()
 
 
+def _is_weekend_only_range(start_d: datetime.date, end_d: datetime.date) -> bool:
+    if start_d > end_d or (end_d - start_d).days > 4:
+        return False
+    cur = start_d
+    while cur <= end_d:
+        if cur.weekday() < 5:
+            return False
+        cur += datetime.timedelta(days=1)
+    return True
+
+
 def get_historical_data(
     ticker: str,
     start_date: Optional[datetime.date] = None,
@@ -157,7 +169,7 @@ def get_historical_data(
     from_listing: bool = False,
 ) -> pd.DataFrame:
     """Retrieve historical OHLCV via Redis -> local CSV -> NSE/yfinance."""
-    ticker = ticker.strip().upper()
+    ticker = validate_ticker_symbol(ticker)
     if interval not in VALID_INTERVALS:
         interval = "1d"
     market_code, suffix = _normalize_market(market)
@@ -166,10 +178,11 @@ def get_historical_data(
     if end_date is None:
         end_date = datetime.date.today()
 
-    # For intraday, BSE, weekly/monthly, or full IPO history: use yfinance directly with interval-aware caching
+    # For intraday, BSE, US, weekly/monthly, or full IPO history: Redis -> Disk CSV -> yfinance
     if is_intraday or market_code != "NSE" or interval != "1d" or from_listing:
         cache_tag = f"{market_code}_{interval}"
-        redis_key = f"tradeone:ohlcv:{ticker}:{cache_tag}:{end_date.isoformat()}:{'max' if from_listing else str(start_date)}"
+        range_tag = "max" if from_listing else str(start_date)
+        redis_key = f"tradeone:ohlcv:{ticker}:{cache_tag}:{end_date.isoformat()}:{range_tag}"
         redis_client = _get_redis_client()
 
         if redis_client is not None:
@@ -184,6 +197,33 @@ def get_historical_data(
             except Exception as exc:
                 logger.warning(f"Redis read failed for {ticker}: {exc}")
 
+        disk_cache_name = (
+            f"{ticker}_{cache_tag}_max.csv"
+            if from_listing
+            else f"{ticker}_{cache_tag}.csv"
+        )
+        disk_cache_path = os.path.join(DATA_DIR, disk_cache_name)
+        df_disk = pd.DataFrame()
+        if not is_intraday and os.path.exists(disk_cache_path):
+            try:
+                df_disk = pd.read_csv(disk_cache_path, index_col="DATE", parse_dates=True)
+                df_disk.index = df_disk.index.date
+                if not df_disk.empty:
+                    last_date = df_disk.index[-1]
+                    needs_earlier = (
+                        not from_listing
+                        and start_date is not None
+                        and start_date < df_disk.index[0]
+                    )
+                    cache_fresh = (time.time() - os.path.getmtime(disk_cache_path)) < settings.MARKET_CACHE_TTL_SECONDS
+                    if not needs_earlier and (last_date >= end_date or cache_fresh):
+                        _write_redis(redis_client, redis_key, df_disk)
+                        MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="disk").inc()
+                        return _slice_range(df_disk, None if from_listing else start_date, end_date, False)
+            except Exception as exc:
+                logger.warning(f"Disk cache read failed for {ticker} ({cache_tag}): {exc}")
+                df_disk = pd.DataFrame()
+
         try:
             df = _fetch_from_yfinance(
                 ticker=ticker,
@@ -195,11 +235,23 @@ def get_historical_data(
             )
             MARKET_CACHE_REQUESTS_TOTAL.labels(result="miss", tier="upstream").inc()
             if not df.empty:
+                if not is_intraday:
+                    try:
+                        df_save = df.copy()
+                        df_save.index.name = "DATE"
+                        df_save.to_csv(disk_cache_path)
+                    except Exception as disk_exc:
+                        logger.warning(f"Disk cache write failed for {ticker}: {disk_exc}")
                 _write_redis(redis_client, redis_key, df)
                 return _slice_range(df, None if from_listing else start_date, end_date, is_intraday)
         except Exception as exc:
             MARKET_CACHE_REQUESTS_TOTAL.labels(result="miss", tier="upstream").inc()
             logger.error(f"yfinance fetch failed for {ticker} ({market_code}, {interval}): {exc}")
+
+        if not df_disk.empty:
+            _write_redis(redis_client, redis_key, df_disk)
+            MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="disk").inc()
+            return _slice_range(df_disk, None if from_listing else start_date, end_date, False)
         return pd.DataFrame()
 
     # Default daily NSE path with Redis + incremental local CSV cache
@@ -220,8 +272,10 @@ def get_historical_data(
 
     cache_path = os.path.join(DATA_DIR, f"{ticker}.csv")
     df_cached = pd.DataFrame()
+    effective_end = min(end_date, datetime.date.today())
     fetch_start = min(start_date, datetime.date(2005, 1, 1)) if start_date else datetime.date(2005, 1, 1)
 
+    needs_earlier = False
     if os.path.exists(cache_path):
         try:
             df_cached = pd.read_csv(cache_path, index_col="DATE", parse_dates=True)
@@ -229,7 +283,7 @@ def get_historical_data(
             if not df_cached.empty:
                 needs_earlier = start_date is not None and start_date < df_cached.index[0]
                 last_date = df_cached.index[-1]
-                if not needs_earlier and last_date >= end_date:
+                if not needs_earlier and last_date >= effective_end:
                     _write_redis(redis_client, redis_key, df_cached)
                     MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="disk").inc()
                     return _slice_range(df_cached, start_date, end_date, False)
@@ -238,14 +292,20 @@ def get_historical_data(
             logger.warning(f"Disk cache corrupt for {ticker}, rebuilding: {exc}")
             df_cached = pd.DataFrame()
 
+    if not df_cached.empty and not needs_earlier and _is_weekend_only_range(fetch_start, effective_end):
+        _write_redis(redis_client, redis_key, df_cached)
+        MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="disk").inc()
+        return _slice_range(df_cached, start_date, end_date, False)
+
     df_new = pd.DataFrame()
-    if fetch_start <= end_date:
+    if fetch_start <= effective_end:
         try:
-            df_new = _fetch_from_nse(ticker, fetch_start, end_date)
+            df_new = _fetch_from_nse(ticker, fetch_start, effective_end)
         except Exception as exc:
             logger.warning(f"NSE fetch failed for {ticker}, attempting yfinance fallback: {exc}")
+        if df_new.empty:
             try:
-                df_new = _fetch_from_yfinance(ticker, fetch_start, end_date, suffix=".NS", interval="1d")
+                df_new = _fetch_from_yfinance(ticker, fetch_start, effective_end, suffix=".NS", interval="1d")
             except Exception as yf_exc:
                 logger.error(f"Both NSE and yfinance failed for {ticker}: {yf_exc}")
 

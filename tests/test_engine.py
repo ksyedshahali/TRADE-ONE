@@ -146,3 +146,155 @@ def test_portfolio_capital_allocation_and_advanced_indicators():
     assert alloc_trades[0]["Allocated ()"] == 50000.0
     assert alloc_trades[0]["P&L ()"] == 10000.0
     assert summary["Net Profit ()"] == 5000.0
+
+
+def test_strict_whitelist_rule_parser_and_ticker_validation():
+    import pytest
+    from shared.rule_parser import parse_rule_expression, validate_ticker_scope, validate_ticker_symbol
+
+    # Reject RCE/code injection, gibberish, unsupported punctuation, and dangling connectors
+    bad_rules = [
+        "__import__('os').system('rm -rf /')",
+        "exec('import os')",
+        "eval('1+1')",
+        "dsgvSWGBWRS",
+        "eafaEvAva",
+        "Close > SMA(20), Open > 10",
+        "Close > SMA(20) AND",
+        "AND Close > SMA(20)",
+        "Close > SMA(20) OR ",
+        "OR Close < SMA(20)",
+        "Close > SMA(20) OR AND Close < SMA(20)",
+        "(Close > SMA(20)",
+        "Close > SMA(20))",
+        "()",
+        "!ls",
+    ]
+    for bad in bad_rules:
+        with pytest.raises(ValueError):
+            parse_rule_expression(bad, "buy")
+
+    # Valid ticker symbols pass; traversal and injection payloads fail
+    assert validate_ticker_symbol("tcs") == "TCS"
+    assert validate_ticker_symbol("M&M") == "M&M"
+    assert validate_ticker_symbol("bajaj-auto") == "BAJAJ-AUTO"
+    assert validate_ticker_scope("tcs, reliance") == "TCS,RELIANCE"
+    assert validate_ticker_scope("") == "PORTFOLIO"
+
+    for bad_ticker in ("../../.env", "TCS;rm", "$(whoami)", "TCS/INFY", ""):
+        with pytest.raises(ValueError):
+            validate_ticker_symbol(bad_ticker)
+
+
+def test_complex_multi_branch_parentheses_and_flexible_keywords():
+    from services.engine_service.custom_strategy import (
+        prepare_custom_features,
+        run_custom_strategy_backtest,
+        validate_custom_rules,
+    )
+
+    buy_rule = (
+        "(Close Is Greater Than (>) SMA(9) OR Close Is Greater Than (>) EMA(9)) "
+        "AND Volume Is Greater Than (>) Volume SMA(5) AND Close Not Equals (!=) Prev Close"
+    )
+    sell_rule = (
+        "Close Is Less Than (<) Listing Month High "
+        "OR Lock Ticker on 50% Profit AND Days in Trade Is Less Than (<) 16 "
+        "OR Days in Trade Is Greater Than (>) 15 AND SMA(9) Crosses Below SMA(50) "
+        "AND Close Is Less Than (<) SMA(9) AND Lock Ticker on 50% Profit"
+    )
+
+    buy_b, sell_b = validate_custom_rules(buy_rule, sell_rule)
+    assert len(buy_b) == 2  # (A OR B) AND C AND D distributes into 2 branches
+    assert len(sell_b) == 3
+
+    dates = [datetime.date(2025, 1, 1) + datetime.timedelta(days=i) for i in range(60)]
+    closes = [100.0 + (i * 0.5) for i in range(55)] + [140.0, 145.0, 150.0, 90.0, 88.0]
+    df = pd.DataFrame(
+        {
+            "Open": closes,
+            "High": [c * 1.02 for c in closes],
+            "Low": [c * 0.98 for c in closes],
+            "Close": closes,
+            "Volume": [1000 + i * 50 for i in range(60)],
+        },
+        index=dates,
+    )
+
+    df_feat = prepare_custom_features(df, buy_rule, sell_rule)
+    assert "VOLUME_SMA_5" in df_feat.columns
+    assert "Prev_Close" in df_feat.columns
+    assert "Listing_Month_High" in df_feat.columns
+
+    res = run_custom_strategy_backtest(df_feat, ticker="COMPLEX", buy_rule=buy_rule, sell_rule=sell_rule)
+    assert res["total_trades"] >= 1
+
+
+def test_short_date_range_sma50_crossover_warms_up_prior_history(monkeypatch):
+    from fastapi.testclient import TestClient
+    import services.engine_service.main as engine_main
+
+    # 60 bars before start_date (falling/flat at 100), then rally starting Oct 1 -> SMA(9) crosses above SMA(50)
+    all_dates = [datetime.date(2026, 7, 1) + datetime.timedelta(days=i) for i in range(120)]
+    start_range = all_dates[70]  # ~2026-09-09, leaving 50 days in range (too short without warmup!)
+    end_range = all_dates[-1]
+    closes = [120.0] * 40 + [90.0] * 35 + [130.0 + (i * 2.0) for i in range(45)]
+    full_df = _make_df(closes, start=all_dates[0])
+
+    captured_starts: list[datetime.date] = []
+
+    async def fake_fetch_ticker_df(client, ticker, start_date=None, end_date=None, **kwargs):
+        captured_starts.append(start_date)
+        mask = pd.Series(True, index=full_df.index)
+        if start_date is not None:
+            mask &= pd.Series(full_df.index, index=full_df.index) >= start_date
+        if end_date is not None:
+            mask &= pd.Series(full_df.index, index=full_df.index) <= end_date
+        return full_df.loc[mask].copy()
+
+    monkeypatch.setattr(engine_main, "_fetch_ticker_df", fake_fetch_ticker_df)
+    client = TestClient(engine_main.app)
+
+    resp = client.post(
+        "/engine/backtest",
+        json={
+            "tickers": ["TCS"],
+            "start_date": start_range.isoformat(),
+            "end_date": end_range.isoformat(),
+            "strategy_name": "Custom",
+            "buy_rule": "SMA(9) Crosses Above SMA(50)",
+            "sell_rule": "SMA(9) Crosses Below SMA(50)",
+            "market": "NSE",
+            "interval": "1d",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert captured_starts and captured_starts[0] < start_range
+    assert len(body["all_trades"]) == 1
+    assert body["all_trades"][0]["Ticker"] == "TCS"
+
+
+def test_market_data_empty_nse_falls_back_to_yfinance(tmp_path, monkeypatch):
+    import services.market_data_service.provider as provider
+
+    monkeypatch.setattr(provider, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(provider, "_get_redis_client", lambda: None)
+    monkeypatch.setattr(provider, "_fetch_from_nse", lambda t, f, e: pd.DataFrame())
+
+    yf_called = {"count": 0}
+
+    def fake_yfinance(ticker, from_date, to_date, suffix=".NS", interval="1d", from_listing=False):
+        yf_called["count"] += 1
+        return _make_df([100.0, 101.0, 102.0], start=datetime.date(2026, 10, 1))
+
+    monkeypatch.setattr(provider, "_fetch_from_yfinance", fake_yfinance)
+
+    df = provider.get_historical_data(
+        "DMART",
+        start_date=datetime.date(2026, 10, 1),
+        end_date=datetime.date(2026, 10, 5),
+        market="NSE",
+    )
+    assert yf_called["count"] == 1
+    assert not df.empty

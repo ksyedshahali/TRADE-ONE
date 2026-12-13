@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   Area,
   AreaChart,
@@ -8,127 +8,257 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { ApiError, BacktestItem, BacktestResponse, SavedStrategy, api } from "../api";
+import {
+  AllocationStrategy,
+  ApiError,
+  BacktestItem,
+  BacktestResponse,
+  MarketCode,
+  TimeframeCode,
+  api,
+} from "../api";
+import { getChartTheme, useTheme } from "../theme";
+import {
+  ActivityIcon,
+  AlertCircleIcon,
+  AlertTriangleIcon,
+  BotIcon,
+  BrandLogoIcon,
+  ChartLineIcon,
+  CheckCircleIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  DatabaseIcon,
+  InfoIcon,
+  PanelLeftCloseIcon,
+  PlayIcon,
+  SaveIcon,
+  SettingsIcon,
+} from "./Icons";
+import { RuleBuilderField, validateRuleSyntax } from "./RuleBuilderField";
+import { SaveStrategyModal } from "./SaveStrategyModal";
+import { TickerMultiSelect } from "./TickerMultiSelect";
 
-interface BacktesterViewProps {
-  loadedStrategy?: SavedStrategy | null;
-  onStrategySaved?: () => void;
-}
-
-const TICKER_PRESETS: Array<{ ticker: string; market: "US" | "NSE" }> = [
-  { ticker: "AAPL", market: "US" },
-  { ticker: "NVDA", market: "US" },
-  { ticker: "SPY", market: "US" },
-  { ticker: "RELIANCE", market: "NSE" },
-  { ticker: "TCS", market: "NSE" },
+const MARKET_OPTIONS: Array<{ label: string; code: MarketCode }> = [
+  { label: "India (NSE)", code: "NSE" },
+  { label: "India (BSE)", code: "BSE" },
+  { label: "US (NASDAQ/NYSE)", code: "US" },
 ];
 
+export const TIMEFRAME_OPTIONS: Array<{ label: string; code: TimeframeCode }> = [
+  { label: "5 Minutes (Max 60d)", code: "5m" },
+  { label: "15 Minutes (Max 60d)", code: "15m" },
+  { label: "30 Minutes (Max 60d)", code: "30m" },
+  { label: "1 Hour (Max 730d)", code: "1h" },
+  { label: "1 Day (Daily)", code: "1d" },
+  { label: "1 Week (Weekly)", code: "1wk" },
+  { label: "1 Month (Monthly)", code: "1mo" },
+];
+
+const INTRADAY_CODES = new Set<TimeframeCode>(["5m", "15m", "30m", "1h"]);
+
+function isoDaysAgo(days: number): string {
+  const dt = new Date();
+  dt.setDate(dt.getDate() - days);
+  return dt.toISOString().slice(0, 10);
+}
+
+export function getTodayIso(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+export interface BacktesterWorkspaceState {
+  market: MarketCode;
+  tickers: string[];
+  interval: TimeframeCode;
+  dataMode: "custom" | "ipo";
+  startDate: string;
+  endDate: string;
+  allocationStrategy: AllocationStrategy;
+  totalCapital: number;
+  fixedLimit: number;
+  buyRule: string;
+  sellRule: string;
+}
+
+export interface BacktestSnapshot {
+  response: BacktestResponse;
+  viewMode: "data" | "backtest";
+  tfLabel: string;
+}
+
+interface BacktesterViewProps {
+  state: BacktesterWorkspaceState;
+  onChangeState: React.Dispatch<React.SetStateAction<BacktesterWorkspaceState>>;
+  lastSnapshot: BacktestSnapshot | null;
+  onSnapshotChange: (snap: BacktestSnapshot | null) => void;
+  sidebarCollapsed: boolean;
+  onCollapseSidebar: () => void;
+  onOpenAutomate: () => void;
+  onToggleAiDock: () => void;
+  onStrategySaved: () => void;
+  topHeader: React.ReactNode;
+}
+
 export const BacktesterView: React.FC<BacktesterViewProps> = ({
-  loadedStrategy,
+  state,
+  onChangeState,
+  lastSnapshot,
+  onSnapshotChange,
+  sidebarCollapsed,
+  onCollapseSidebar,
+  onOpenAutomate,
+  onToggleAiDock,
   onStrategySaved,
+  topHeader,
 }) => {
-  const [tickersInput, setTickersInput] = useState("AAPL");
-  const [market, setMarket] = useState<"US" | "NSE" | "BSE">("US");
-  const [startDate, setStartDate] = useState("2022-01-01");
-  const [endDate, setEndDate] = useState(new Date().toISOString().slice(0, 10));
-  const [strategyName, setStrategyName] = useState<"SMA_9" | "Listing_Month" | "Custom">("SMA_9");
-  const [buyRule, setBuyRule] = useState("Close > SMA(9)");
-  const [sellRule, setSellRule] = useState("PROFIT_PCT >= 5");
-  const [saveLabel, setSaveLabel] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [loadingMode, setLoadingMode] = useState<"data" | "backtest" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [result, setResult] = useState<BacktestResponse | null>(null);
-  const [selectedTickerIndex, setSelectedTickerIndex] = useState(0);
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [selectedTickerIdx, setSelectedTickerIdx] = useState(0);
+  const [openHoldingsExpanded, setOpenHoldingsExpanded] = useState(false);
+  const [expandedDataTickers, setExpandedDataTickers] = useState<Record<string, boolean>>({});
+  const { theme } = useTheme();
+  const chartColors = useMemo(() => getChartTheme(theme), [theme]);
 
-  useEffect(() => {
-    if (!loadedStrategy) return;
-    setTickersInput(loadedStrategy.Ticker);
-    if (loadedStrategy.StrategyName === "Listing_Month") {
-      setStrategyName("Listing_Month");
-    } else if (loadedStrategy.StrategyName === "SMA_9") {
-      setStrategyName("SMA_9");
-    } else {
-      setStrategyName("Custom");
-    }
-    if (loadedStrategy.BuyRule && loadedStrategy.BuyRule !== "Default") {
-      setBuyRule(loadedStrategy.BuyRule);
-    }
-    if (loadedStrategy.SellRule && loadedStrategy.SellRule !== "Default") {
-      setSellRule(loadedStrategy.SellRule);
-    }
-    setNotice(`Loaded saved strategy "${loadedStrategy.StrategyName}" for ${loadedStrategy.Ticker}.`);
-  }, [loadedStrategy]);
+  const today = getTodayIso();
+  const minDate = "1995-01-01";
+  const isIntraday = INTRADAY_CODES.has(state.interval);
+  const fromListing = !isIntraday && state.dataMode === "ipo";
+  const invalidDateRange =
+    !fromListing && (!state.startDate || !state.endDate || state.startDate >= state.endDate);
 
-  function applyPreset(preset: { ticker: string; market: "US" | "NSE" }) {
-    setTickersInput(preset.ticker);
-    setMarket(preset.market);
-    setError(null);
+  const tfLabel =
+    TIMEFRAME_OPTIONS.find((opt) => opt.code === state.interval)?.label || "1 Day (Daily)";
+
+  function handleIntervalChange(nextInterval: TimeframeCode) {
+    const nextIsIntraday = INTRADAY_CODES.has(nextInterval);
+    let nextStart = state.startDate;
+    if (nextInterval === "5m" || nextInterval === "15m" || nextInterval === "30m") {
+      nextStart = isoDaysAgo(59);
+    } else if (nextInterval === "1h") {
+      nextStart = isoDaysAgo(729);
+    } else if (INTRADAY_CODES.has(state.interval)) {
+      nextStart = "2005-01-01";
+    }
+    onChangeState((prev) => ({
+      ...prev,
+      interval: nextInterval,
+      dataMode: nextIsIntraday ? "custom" : prev.dataMode,
+      startDate: nextStart,
+    }));
   }
 
-  async function handleRunBacktest(e: React.FormEvent) {
-    e.preventDefault();
-    const tickers = tickersInput
-      .split(",")
-      .map((t) => t.trim().toUpperCase())
-      .filter(Boolean);
-    if (tickers.length === 0) {
-      setError("Enter at least one ticker symbol.");
+  async function runEngine(dataOnly: boolean) {
+    setError(null);
+    setWarning(null);
+    setNotice(null);
+
+    if (state.tickers.length === 0) {
+      setWarning("Please enter at least one ticker.");
       return;
     }
-    setError(null);
-    setNotice(null);
-    setLoading(true);
+    if (invalidDateRange) {
+      setError("From Date must be earlier than To Date.");
+      return;
+    }
+    if (!dataOnly) {
+      const buyErr = validateRuleSyntax(state.buyRule, "buy", true);
+      if (buyErr) {
+        setError(buyErr);
+        return;
+      }
+      const sellErr = validateRuleSyntax(state.sellRule, "sell", true);
+      if (sellErr) {
+        setError(sellErr);
+        return;
+      }
+    }
+
+    setLoadingMode(dataOnly ? "data" : "backtest");
     try {
-      const data = await api.runBacktest({
-        tickers,
-        start_date: startDate || undefined,
-        end_date: endDate || undefined,
-        strategy_name: strategyName,
+      const resp = await api.runBacktest({
+        tickers: state.tickers,
+        start_date: fromListing ? null : state.startDate,
+        end_date: state.endDate,
+        strategy_name: "Custom",
         include_ohlcv: true,
-        market,
-        buy_rule: strategyName === "Custom" ? buyRule : undefined,
-        sell_rule: strategyName === "Custom" ? sellRule : undefined,
+        data_only: dataOnly,
+        market: state.market,
+        interval: state.interval,
+        from_listing: fromListing,
+        buy_rule: state.buyRule,
+        sell_rule: state.sellRule,
+        allocation_strategy: state.allocationStrategy,
+        total_capital:
+          state.allocationStrategy === "Skip Capital Allocation" ? 0 : state.totalCapital,
+        fixed_limit:
+          state.allocationStrategy === "Fixed Limit Per Stock" ? state.fixedLimit : null,
       });
-      setResult(data);
-      setSelectedTickerIndex(0);
+
+      onSnapshotChange({
+        response: resp,
+        viewMode: dataOnly ? "data" : "backtest",
+        tfLabel,
+      });
+      setSelectedTickerIdx(0);
+
+      if (dataOnly) {
+        const loaded = resp.items.filter((it) => it.data_found);
+        const initExpanded: Record<string, boolean> = {};
+        loaded.forEach((it) => {
+          initExpanded[it.ticker] = loaded.length <= 2;
+        });
+        setExpandedDataTickers(initExpanded);
+      }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Backtest request failed.");
+      const msg = err instanceof ApiError ? err.message : "Engine request failed.";
+      setError(`Engine error: ${msg}`);
     } finally {
-      setLoading(false);
+      setLoadingMode(null);
     }
   }
 
-  async function handleSaveStrategy() {
-    const primaryTicker = tickersInput.split(",")[0]?.trim().toUpperCase();
-    if (!primaryTicker) {
-      setError("Enter a ticker before saving.");
-      return;
-    }
-    setError(null);
-    setNotice(null);
-    setSaving(true);
-    try {
-      const resp = await api.saveStrategy({
-        strategy_name: saveLabel.trim() || strategyName,
-        ticker: primaryTicker,
-        buy_rule: strategyName === "Custom" ? buyRule : undefined,
-        sell_rule: strategyName === "Custom" ? sellRule : undefined,
-      });
-      setNotice(`Saved strategy #${resp.strategy_id} for ${primaryTicker}.`);
-      onStrategySaved?.();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not save strategy.");
-    } finally {
-      setSaving(false);
-    }
-  }
+  const snapshot = lastSnapshot;
+  const payload = snapshot?.response || null;
+  const items = payload?.items || [];
+  const loadedItems = items.filter((it) => it.data_found);
+  const allTrades = payload?.all_trades || [];
+  const summary = payload?.portfolio_summary;
+  const skipAlloc = summary ? summary["Skip Allocation"] !== false : true;
+
+  const openTrades = useMemo(
+    () => allTrades.filter((t) => t.Status === "Still Holding"),
+    [allTrades]
+  );
+  const validTrades = useMemo(
+    () => allTrades.filter((t) => !String(t.Status || "").includes("Skipped")),
+    [allTrades]
+  );
+  const winningTrades = useMemo(
+    () => validTrades.filter((t) => Number(t["P&L (%)"] || 0) > 0).length,
+    [validTrades]
+  );
+  const winRate = validTrades.length > 0 ? (winningTrades / validTrades.length) * 100 : 0;
+  const cumulativeSumPct = useMemo(
+    () => validTrades.reduce((acc, t) => acc + Number(t["P&L (%)"] || 0), 0),
+    [validTrades]
+  );
+  const bestTrade = useMemo(() => {
+    if (validTrades.length === 0) return null;
+    return validTrades.reduce((best, cur) =>
+      Number(cur["P&L (%)"] || 0) > Number(best["P&L (%)"] || 0) ? cur : best
+    );
+  }, [validTrades]);
+  const uniqueTickers = useMemo(
+    () => new Set(validTrades.map((t) => t.Ticker)).size,
+    [validTrades]
+  );
 
   const activeItem: BacktestItem | null =
-    result && result.items.length > 0
-      ? result.items[Math.min(selectedTickerIndex, result.items.length - 1)]
-      : null;
+    items.length > 0 ? items[Math.min(selectedTickerIdx, items.length - 1)] : null;
 
   const equitySeries = useMemo(() => {
     if (!activeItem?.results?.trades) return [];
@@ -138,290 +268,994 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
       return {
         label: trade["Exit Date"] || `Trade ${idx + 1}`,
         equity: Number(equity.toFixed(2)),
-        pnlPct: trade["P&L (%)"],
       };
     });
   }, [activeItem]);
 
   return (
-    <div>
-      <div className="card">
-        <div className="row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
-          <h3 style={{ margin: 0 }}>Strategy Backtester</h3>
-          <div className="row">
-            <span className="muted">Presets:</span>
-            {TICKER_PRESETS.map((preset) => (
-              <button
-                key={preset.ticker}
-                type="button"
-                className="btn btn-sm"
-                onClick={() => applyPreset(preset)}
-              >
-                {preset.ticker} ({preset.market})
-              </button>
-            ))}
+    <div className="app-shell">
+      <aside className={`app-sidebar ${sidebarCollapsed ? "collapsed" : ""}`}>
+        <div className="app-sidebar-top">
+          <div className="app-brand-row">
+            <div className="app-brand-mark">
+              <BrandLogoIcon size={16} />
+            </div>
+            <div>
+              <div className="app-sidebar-brand">Trade One</div>
+              <div className="app-sidebar-sub">Quant Studio</div>
+            </div>
           </div>
+          <button
+            type="button"
+            className="sidebar-toggle-btn"
+            title="Collapse sidebar"
+            aria-label="Collapse sidebar"
+            onClick={onCollapseSidebar}
+          >
+            <PanelLeftCloseIcon size={16} />
+          </button>
         </div>
 
-        {error && <div className="alert alert-error">{error}</div>}
-        {notice && <div className="alert alert-ok">{notice}</div>}
+        {/* --- 1. ASSET & TIMEFRAME --- */}
+        <div className="sidebar-section">
+          <h2 className="sidebar-section-header">
+            <span className="sidebar-section-num">1</span>
+            <span>Asset &amp; Timeframe</span>
+          </h2>
 
-        <form onSubmit={handleRunBacktest}>
-          <div className="grid-2">
-            <div className="field">
-              <label htmlFor="bt-tickers">Tickers (comma-separated)</label>
-              <input
-                id="bt-tickers"
-                value={tickersInput}
-                onChange={(e) => setTickersInput(e.target.value)}
-                placeholder="AAPL, NVDA or RELIANCE"
-              />
-            </div>
-
-            <div className="grid-2">
-              <div className="field">
-                <label htmlFor="bt-market">Market</label>
-                <select
-                  id="bt-market"
-                  value={market}
-                  onChange={(e) => setMarket(e.target.value as "US" | "NSE" | "BSE")}
-                >
-                  <option value="US">US (NASDAQ / NYSE)</option>
-                  <option value="NSE">India (NSE)</option>
-                  <option value="BSE">India (BSE)</option>
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="bt-strategy">Strategy</label>
-                <select
-                  id="bt-strategy"
-                  value={strategyName}
-                  onChange={(e) =>
-                    setStrategyName(e.target.value as "SMA_9" | "Listing_Month" | "Custom")
-                  }
-                >
-                  <option value="SMA_9">SMA_9</option>
-                  <option value="Listing_Month">Listing_Month</option>
-                  <option value="Custom">Custom Buy / Sell Rule</option>
-                </select>
-              </div>
-            </div>
+          <div className="field">
+            <label htmlFor="sb-market">Select Market</label>
+            <select
+              id="sb-market"
+              value={state.market}
+              onChange={(e) =>
+                onChangeState((prev) => ({ ...prev, market: e.target.value as MarketCode }))
+              }
+            >
+              {MARKET_OPTIONS.map((m) => (
+                <option key={m.code} value={m.code}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
           </div>
 
-          <div className="grid-2">
-            <div className="field">
-              <label htmlFor="bt-start">Start Date</label>
-              <input
-                id="bt-start"
-                type="date"
-                value={startDate}
-                onChange={(e) => setStartDate(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="bt-end">End Date</label>
-              <input
-                id="bt-end"
-                type="date"
-                value={endDate}
-                onChange={(e) => setEndDate(e.target.value)}
-              />
-            </div>
+          <TickerMultiSelect
+            id="sb-tickers"
+            label="Enter / Search Stock Ticker(s)"
+            value={state.tickers}
+            onChange={(next) => onChangeState((prev) => ({ ...prev, tickers: next }))}
+            placeholder="Search NSE stocks (e.g. TCS, RELIANCE, RUBICON)..."
+            market={state.market}
+          />
+
+          <div className="field">
+            <label htmlFor="sb-timeframe">Timeframe</label>
+            <select
+              id="sb-timeframe"
+              value={state.interval}
+              onChange={(e) => handleIntervalChange(e.target.value as TimeframeCode)}
+            >
+              {TIMEFRAME_OPTIONS.map((opt) => (
+                <option key={opt.code} value={opt.code}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
           </div>
 
-          {strategyName === "Custom" && (
-            <div className="grid-2">
-              <div className="field">
-                <label htmlFor="bt-buy">Buy Rule</label>
+          <div className="field">
+            <div className="st-label">History to Load</div>
+            <div className="segmented-control" role="group" aria-label="History mode">
+              <button
+                type="button"
+                className={`segmented-btn ${!fromListing ? "active" : ""}`}
+                aria-pressed={!fromListing}
+                onClick={() => onChangeState((prev) => ({ ...prev, dataMode: "custom" }))}
+              >
+                Custom Dates
+              </button>
+              {!isIntraday && (
+                <button
+                  type="button"
+                  className={`segmented-btn ${fromListing ? "active" : ""}`}
+                  aria-pressed={fromListing}
+                  onClick={() => onChangeState((prev) => ({ ...prev, dataMode: "ipo" }))}
+                >
+                  Since IPO
+                </button>
+              )}
+            </div>
+            {isIntraday && (
+              <div className="st-caption">Intraday timeframes cannot fetch data since IPO.</div>
+            )}
+          </div>
+
+          {fromListing ? (
+            <div className="field">
+              <label htmlFor="sb-end-date">To Date</label>
+              <input
+                id="sb-end-date"
+                type="date"
+                min={minDate}
+                max={today}
+                value={state.endDate}
+                onChange={(e) => onChangeState((prev) => ({ ...prev, endDate: e.target.value }))}
+              />
+            </div>
+          ) : (
+            <div className="field-row-2 field">
+              <div>
+                <label htmlFor="sb-start-date">From Date</label>
                 <input
-                  id="bt-buy"
-                  value={buyRule}
-                  onChange={(e) => setBuyRule(e.target.value)}
-                  placeholder="Close > SMA(9)"
+                  id="sb-start-date"
+                  type="date"
+                  min={minDate}
+                  max={today}
+                  value={state.startDate}
+                  onChange={(e) =>
+                    onChangeState((prev) => ({ ...prev, startDate: e.target.value }))
+                  }
                 />
               </div>
-              <div className="field">
-                <label htmlFor="bt-sell">Sell Rule</label>
+              <div>
+                <label htmlFor="sb-end-date">To Date</label>
                 <input
-                  id="bt-sell"
-                  value={sellRule}
-                  onChange={(e) => setSellRule(e.target.value)}
-                  placeholder="PROFIT_PCT >= 5"
+                  id="sb-end-date"
+                  type="date"
+                  min={minDate}
+                  max={today}
+                  value={state.endDate}
+                  onChange={(e) => onChangeState((prev) => ({ ...prev, endDate: e.target.value }))}
                 />
               </div>
             </div>
           )}
 
-          <div className="row" style={{ justifyContent: "space-between", marginTop: 8 }}>
-            <div className="row">
-              <button type="submit" className="btn btn-primary" disabled={loading}>
-                {loading ? "Running Backtest..." : "Run Backtest"}
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={saving}
-                onClick={handleSaveStrategy}
-              >
-                {saving ? "Saving..." : "Save Strategy"}
-              </button>
+          {invalidDateRange && (
+            <div className="st-alert st-alert-err" style={{ padding: "7px 10px", fontSize: "0.78rem" }}>
+              <AlertCircleIcon size={14} className="st-alert-icon" />
+              <div className="st-alert-content">From Date must be earlier than To Date.</div>
             </div>
-            <div style={{ minWidth: 220 }}>
-              <input
-                value={saveLabel}
-                onChange={(e) => setSaveLabel(e.target.value)}
-                placeholder="Optional label when saving"
-                aria-label="Strategy save label"
-              />
-            </div>
-          </div>
-        </form>
-      </div>
+          )}
 
-      {result && activeItem && (
-        <div className="card">
-          <div className="row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
-            <h3 style={{ margin: 0 }}>
-              Results: {activeItem.ticker} ({result.strategy_name})
-            </h3>
-            {result.items.length > 1 && (
-              <div className="row">
-                {result.items.map((item, idx) => (
-                  <button
-                    key={item.ticker}
-                    type="button"
-                    className={`tab-btn ${idx === selectedTickerIndex ? "active" : ""}`}
-                    onClick={() => setSelectedTickerIndex(idx)}
-                  >
-                    {item.ticker}
-                  </button>
-                ))}
-              </div>
-            )}
+          <button
+            type="button"
+            className="btn btn-full"
+            disabled={invalidDateRange || loadingMode !== null}
+            onClick={() => void runEngine(true)}
+          >
+            <DatabaseIcon size={15} />
+            <span>{loadingMode === "data" ? "Fetching Data..." : "Get Data"}</span>
+          </button>
+        </div>
+
+        {/* --- 2. CAPITAL ALLOCATION --- */}
+        <div className="sidebar-section">
+          <h2 className="sidebar-section-header">
+            <span className="sidebar-section-num">2</span>
+            <span>Capital Allocation</span>
+          </h2>
+          <div className="field">
+            <label htmlFor="sb-alloc">Allocation Strategy</label>
+            <select
+              id="sb-alloc"
+              value={state.allocationStrategy}
+              onChange={(e) =>
+                onChangeState((prev) => ({
+                  ...prev,
+                  allocationStrategy: e.target.value as AllocationStrategy,
+                }))
+              }
+            >
+              <option value="Skip Capital Allocation">Skip Capital Allocation</option>
+              <option value="Fixed Limit Per Stock">Fixed Limit Per Stock</option>
+              <option value="Equal Split Across All Tickers">Equal Split Across All Tickers</option>
+            </select>
           </div>
 
-          {!activeItem.data_found || !activeItem.results ? (
-            <div className="alert alert-warn">
-              No historical data found for {activeItem.ticker} on {market}.
-            </div>
-          ) : (
+          {state.allocationStrategy !== "Skip Capital Allocation" && (
             <>
-              <div className="grid-kpi">
-                <div className="kpi-card">
-                  <div className="kpi-label">Total Trades</div>
-                  <div className="kpi-value">{activeItem.results.total_trades}</div>
-                </div>
-                <div className="kpi-card">
-                  <div className="kpi-label">Win Rate</div>
-                  <div className="kpi-value">{activeItem.results.win_rate.toFixed(1)}%</div>
-                </div>
-                <div className="kpi-card">
-                  <div className="kpi-label">Cumulative P&amp;L</div>
-                  <div
-                    className="kpi-value"
-                    style={{
-                      color:
-                        activeItem.results.cumulative_pnl >= 0 ? "var(--green)" : "var(--red)",
-                    }}
-                  >
-                    {activeItem.results.cumulative_pnl.toFixed(2)}%
-                  </div>
-                </div>
-                <div className="kpi-card">
-                  <div className="kpi-label">Max Drawdown</div>
-                  <div className="kpi-value">{activeItem.results.max_drawdown.toFixed(2)}%</div>
-                </div>
-                <div className="kpi-card">
-                  <div className="kpi-label">Sharpe Ratio</div>
-                  <div className="kpi-value">{activeItem.results.sharpe_ratio.toFixed(2)}</div>
-                </div>
+              <div className="field">
+                <label htmlFor="sb-total-cap">Total Starting Capital (₹)</label>
+                <input
+                  id="sb-total-cap"
+                  type="number"
+                  min={0}
+                  step={1000}
+                  value={state.totalCapital}
+                  onChange={(e) =>
+                    onChangeState((prev) => ({
+                      ...prev,
+                      totalCapital: Math.max(0, Number(e.target.value) || 0),
+                    }))
+                  }
+                />
               </div>
 
-              <div className="grid-2">
-                <div>
-                  <h4 style={{ marginTop: 0 }}>Close Price ({activeItem.record_count} bars)</h4>
-                  <div style={{ width: "100%", height: 260 }}>
-                    <ResponsiveContainer>
-                      <AreaChart data={activeItem.ohlcv}>
-                        <CartesianGrid stroke="#263455" strokeDasharray="3 3" />
-                        <XAxis dataKey="Date" stroke="#93a4c7" minTickGap={30} />
-                        <YAxis stroke="#93a4c7" domain={["auto", "auto"]} />
-                        <Tooltip />
-                        <Area
-                          type="monotone"
-                          dataKey="Close"
-                          stroke="#38bdf8"
-                          fill="#0284c7"
-                          fillOpacity={0.25}
-                        />
-                      </AreaChart>
-                    </ResponsiveContainer>
-                  </div>
-                </div>
-
-                <div>
-                  <h4 style={{ marginTop: 0 }}>Strategy Equity Index (Base 100)</h4>
-                  {equitySeries.length === 0 ? (
-                    <div className="muted">No closed trades generated in this window.</div>
-                  ) : (
-                    <div style={{ width: "100%", height: 260 }}>
-                      <ResponsiveContainer>
-                        <AreaChart data={equitySeries}>
-                          <CartesianGrid stroke="#263455" strokeDasharray="3 3" />
-                          <XAxis dataKey="label" stroke="#93a4c7" minTickGap={20} />
-                          <YAxis stroke="#93a4c7" domain={["auto", "auto"]} />
-                          <Tooltip />
-                          <Area
-                            type="monotone"
-                            dataKey="equity"
-                            stroke="#22c55e"
-                            fill="#16a34a"
-                            fillOpacity={0.25}
-                          />
-                        </AreaChart>
-                      </ResponsiveContainer>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {activeItem.results.trades.length > 0 && (
-                <div className="table-wrap" style={{ marginTop: 14 }}>
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Entry Date</th>
-                        <th>Entry Price</th>
-                        <th>Exit Date</th>
-                        <th>Exit Price</th>
-                        <th>Status</th>
-                        <th>P&amp;L (%)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activeItem.results.trades.map((tr, i) => (
-                        <tr key={`${tr["Entry Date"]}-${i}`}>
-                          <td>{tr["Entry Date"]}</td>
-                          <td>{tr["Entry Price"]?.toFixed(2)}</td>
-                          <td>{tr["Exit Date"]}</td>
-                          <td>{tr["Exit Price"]?.toFixed(2)}</td>
-                          <td>{tr.Status}</td>
-                          <td
-                            style={{
-                              color: tr["P&L (%)"] >= 0 ? "var(--green)" : "var(--red)",
-                            }}
-                          >
-                            {tr["P&L (%)"]?.toFixed(2)}%
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+              {state.allocationStrategy === "Fixed Limit Per Stock" && (
+                <div className="field">
+                  <label htmlFor="sb-fixed-limit">Fixed Limit Per Stock (₹)</label>
+                  <input
+                    id="sb-fixed-limit"
+                    type="number"
+                    min={0}
+                    step={500}
+                    value={state.fixedLimit}
+                    onChange={(e) =>
+                      onChangeState((prev) => ({
+                        ...prev,
+                        fixedLimit: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                  />
                 </div>
               )}
             </>
           )}
         </div>
+
+        {/* --- 3. DEFINE RULES --- */}
+        <div className="sidebar-section">
+          <h2 className="sidebar-section-header">
+            <span className="sidebar-section-num">3</span>
+            <span>Define Rules</span>
+          </h2>
+
+          <RuleBuilderField
+            idPrefix="buy"
+            side="buy"
+            heading="BUY Strategy"
+            value={state.buyRule}
+            onChange={(next) => onChangeState((prev) => ({ ...prev, buyRule: next }))}
+            placeholder="Select above or type whitelisted metric/logic (e.g. Close Is Greater Than (>) SMA(20))"
+            heightPx={100}
+          />
+
+          <RuleBuilderField
+            idPrefix="sell"
+            side="sell"
+            heading="SELL / Exit Strategy"
+            value={state.sellRule}
+            onChange={(next) => onChangeState((prev) => ({ ...prev, sellRule: next }))}
+            placeholder="Select above or type whitelisted metric/logic (e.g. Close Is Less Than (<) SMA(20))"
+            heightPx={120}
+          />
+
+          <button
+            type="button"
+            className="btn btn-primary btn-full"
+            disabled={invalidDateRange || loadingMode !== null}
+            onClick={() => void runEngine(false)}
+          >
+            <PlayIcon size={15} />
+            <span>{loadingMode === "backtest" ? "Running Backtest..." : "Execute Backtest"}</span>
+          </button>
+        </div>
+
+        {/* --- 4. AUTOMATE TRADE SETUP --- */}
+        <div className="sidebar-section">
+          <h2 className="sidebar-section-header">
+            <span className="sidebar-section-num">4</span>
+            <span>Automate &amp; AI</span>
+          </h2>
+          <button
+            type="button"
+            className="btn btn-full"
+            style={{ marginBottom: 8 }}
+            onClick={onOpenAutomate}
+          >
+            <SettingsIcon size={15} />
+            <span>Automate Trade Setup</span>
+          </button>
+
+          <button type="button" className="btn btn-full" onClick={onToggleAiDock}>
+            <BotIcon size={15} />
+            <span>AI Analyst</span>
+          </button>
+        </div>
+      </aside>
+
+      <main className="app-main">
+        {topHeader}
+
+        <div className="st-action-bar">
+          <div>
+            <h2 className="page-title">
+              <ChartLineIcon size={20} />
+              <span>Portfolio Strategy Backtester</span>
+            </h2>
+            <p className="page-subtitle">
+              Test rule-based equity strategies across NSE, BSE, or US tickers with full OHLCV replay.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setSaveModalOpen(true)}
+          >
+            <SaveIcon size={15} />
+            <span>Save Strategy</span>
+          </button>
+        </div>
+
+        {loadingMode && (
+          <div className="st-alert st-alert-info">
+            <ActivityIcon className="st-alert-icon" />
+            <div className="st-alert-content">
+              {loadingMode === "data"
+                ? `Fetching historical data for ${state.tickers.length} ticker(s)`
+                : `Running portfolio backtest for ${state.tickers.length} ticker(s)`}{" "}
+              (you can use the AI Analyst in parallel)
+            </div>
+          </div>
+        )}
+        {warning && (
+          <div className="st-alert st-alert-warn">
+            <AlertTriangleIcon className="st-alert-icon" />
+            <div className="st-alert-content">{warning}</div>
+          </div>
+        )}
+        {error && (
+          <div className="st-alert st-alert-err">
+            <AlertCircleIcon className="st-alert-icon" />
+            <div className="st-alert-content">{error}</div>
+          </div>
+        )}
+        {notice && (
+          <div className="st-alert st-alert-ok">
+            <CheckCircleIcon className="st-alert-icon" />
+            <div className="st-alert-content">{notice}</div>
+          </div>
+        )}
+
+        {!snapshot && !loadingMode && (
+          <div className="st-alert st-alert-info">
+            <InfoIcon className="st-alert-icon" />
+            <div className="st-alert-content">
+              Configure your assets, timeframe, capital allocation, and Buy/Sell rules in the left
+              sidebar, then click <strong>Get Data</strong> or{" "}
+              <strong>Execute Backtest</strong>.
+            </div>
+          </div>
+        )}
+
+        {/* ==================== DATA-ONLY VIEW ==================== */}
+        {snapshot && snapshot.viewMode === "data" && (
+          <section className="st-section">
+            <div className="page-header-row" style={{ marginBottom: 8 }}>
+              <div>
+                <h2 className="page-title" style={{ fontSize: "1.12rem" }}>
+                  <DatabaseIcon size={18} />
+                  <span>Historical OHLCV Data ({loadedItems.length} Assets Loaded)</span>
+                </h2>
+                <div className="st-caption" style={{ marginTop: 3 }}>
+                  Click any stock below to inspect its clean historical table (Date, Open, High, Low,
+                  Close, Volume).
+                </div>
+              </div>
+              <span className="badge badge-info">{snapshot.tfLabel}</span>
+            </div>
+
+            {loadedItems.length === 0 ? (
+              <div className="st-alert st-alert-warn">
+                <AlertTriangleIcon className="st-alert-icon" />
+                <div className="st-alert-content">
+                  No historical data found for the entered ticker(s) and timeframe.
+                </div>
+              </div>
+            ) : (
+              loadedItems.map((item) => {
+                const isExpanded = !!expandedDataTickers[item.ticker];
+                return (
+                  <div key={item.ticker} className="st-expander">
+                    <button
+                      type="button"
+                      className="st-expander-header"
+                      onClick={() =>
+                        setExpandedDataTickers((prev) => ({
+                          ...prev,
+                          [item.ticker]: !prev[item.ticker],
+                        }))
+                      }
+                    >
+                      <span className="st-expander-title">
+                        <span className="mono">{item.ticker}</span>
+                        <span className="badge">{item.ohlcv.length} Records</span>
+                      </span>
+                      {isExpanded ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}
+                    </button>
+
+                    {isExpanded && (
+                      <div className="st-expander-body">
+                        {item.ohlcv.length > 1 && (
+                          <div style={{ width: "100%", height: 225, marginBottom: 14 }}>
+                            <ResponsiveContainer>
+                              <AreaChart data={item.ohlcv}>
+                                <defs>
+                                  <linearGradient id={`ohlcvGrad-${item.ticker}`} x1="0" y1="0" x2="0" y2="1">
+                                    <stop offset="5%" stopColor={chartColors.priceStroke} stopOpacity={0.32} />
+                                    <stop offset="95%" stopColor={chartColors.priceStroke} stopOpacity={0.02} />
+                                  </linearGradient>
+                                </defs>
+                                <CartesianGrid stroke={chartColors.grid} strokeDasharray="3 3" />
+                                <XAxis
+                                  dataKey="Date"
+                                  stroke={chartColors.axis}
+                                  tick={{ fill: chartColors.axis, fontSize: 11 }}
+                                  minTickGap={30}
+                                />
+                                <YAxis
+                                  stroke={chartColors.axis}
+                                  tick={{ fill: chartColors.axis, fontSize: 11 }}
+                                  domain={["auto", "auto"]}
+                                />
+                                <Tooltip
+                                  contentStyle={{
+                                    background: chartColors.tooltipBg,
+                                    border: `1px solid ${chartColors.tooltipBorder}`,
+                                    borderRadius: 10,
+                                    color: chartColors.tooltipText,
+                                    fontSize: 12,
+                                    boxShadow: "var(--shadow-md)",
+                                  }}
+                                />
+                                <Area
+                                  type="monotone"
+                                  dataKey="Close"
+                                  stroke={chartColors.priceStroke}
+                                  strokeWidth={2}
+                                  fill={`url(#ohlcvGrad-${item.ticker})`}
+                                />
+                              </AreaChart>
+                            </ResponsiveContainer>
+                          </div>
+                        )}
+
+                        <div className="table-wrap">
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>Date</th>
+                                <th>Open</th>
+                                <th>High</th>
+                                <th>Low</th>
+                                <th>Close</th>
+                                <th>Volume</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {item.ohlcv.map((row, idx) => (
+                                <tr key={`${row.Date}-${idx}`}>
+                                  <td>{row.Date}</td>
+                                  <td>{row.Open.toFixed(2)}</td>
+                                  <td>{row.High.toFixed(2)}</td>
+                                  <td>{row.Low.toFixed(2)}</td>
+                                  <td>{row.Close.toFixed(2)}</td>
+                                  <td>{row.Volume.toLocaleString("en-IN")}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </section>
+        )}
+
+        {/* ==================== BACKTEST RESULTS VIEW ==================== */}
+        {snapshot && snapshot.viewMode === "backtest" && (
+          <section className="st-section">
+            <div className="page-header-row" style={{ marginBottom: 12 }}>
+              <h2 className="page-title" style={{ fontSize: "1.12rem" }}>
+                <ActivityIcon size={18} />
+                <span>Portfolio Backtest Results</span>
+              </h2>
+              <span className="badge badge-info">{snapshot.tfLabel}</span>
+            </div>
+
+            {allTrades.length === 0 ? (
+              <div className="st-alert st-alert-warn">
+                <AlertTriangleIcon className="st-alert-icon" />
+                <div className="st-alert-content">
+                  <div>No trades were triggered for any of the selected stocks.</div>
+                  {items.length > 0 && (
+                    <div className="row" style={{ marginTop: 8, gap: 6 }}>
+                      {items.map((it) => {
+                        const firstDt = it.ohlcv?.[0]?.Date;
+                        const lastDt = it.ohlcv?.[it.ohlcv.length - 1]?.Date;
+                        return it.data_found ? (
+                          <span key={it.ticker} className="badge">
+                            {it.ticker}: {it.record_count} bars
+                            {firstDt && lastDt ? ` (${firstDt} → ${lastDt})` : ""}
+                          </span>
+                        ) : (
+                          <span key={it.ticker} className="badge badge-err">
+                            {it.ticker}: No market data found
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+                {openTrades.length > 0 && (
+                  <div className="st-expander">
+                    <button
+                      type="button"
+                      className="st-expander-header"
+                      onClick={() => setOpenHoldingsExpanded((prev) => !prev)}
+                    >
+                      <span className="st-expander-title">
+                        <span className="rule-dot rule-dot--buy" />
+                        <span>Active Holdings</span>
+                        <span className="badge badge-ok">{openTrades.length} Open</span>
+                      </span>
+                      {openHoldingsExpanded ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}
+                    </button>
+                    {openHoldingsExpanded && (
+                      <div className="st-expander-body">
+                        <div className="table-wrap">
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>Ticker</th>
+                                <th>Entry Date</th>
+                                <th>Entry Price</th>
+                                <th>Current Date</th>
+                                <th>Last Price</th>
+                                <th>Status</th>
+                                {!skipAlloc && <th>Allocated</th>}
+                                {!skipAlloc && <th>P&amp;L</th>}
+                                <th>P&amp;L (%)</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {openTrades.map((tr, i) => (
+                                <tr key={`${tr.Ticker}-${tr["Entry Date"]}-${i}`}>
+                                  <td>
+                                    <strong className="mono">{tr.Ticker}</strong>
+                                  </td>
+                                  <td>{tr["Entry Date"]}</td>
+                                  <td>{Number(tr["Entry Price"]).toFixed(2)}</td>
+                                  <td>{tr["Exit Date"]}</td>
+                                  <td>{Number(tr["Exit Price"]).toFixed(2)}</td>
+                                  <td>
+                                    <span className="badge badge-ok">Active</span>
+                                  </td>
+                                  {!skipAlloc && (
+                                    <td>{Number(tr["Allocated ()"] ?? 0).toLocaleString("en-IN")}</td>
+                                  )}
+                                  {!skipAlloc && (
+                                    <td
+                                      style={{
+                                        color:
+                                          Number(tr["P&L ()"] ?? 0) >= 0
+                                            ? "var(--positive)"
+                                            : "var(--negative)",
+                                        fontWeight: 600,
+                                      }}
+                                    >
+                                      {Number(tr["P&L ()"] ?? 0).toLocaleString("en-IN", {
+                                        minimumFractionDigits: 2,
+                                        maximumFractionDigits: 2,
+                                      })}
+                                    </td>
+                                  )}
+                                  <td
+                                    style={{
+                                      color:
+                                        tr["P&L (%)"] >= 0 ? "var(--positive)" : "var(--negative)",
+                                      fontWeight: 600,
+                                    }}
+                                  >
+                                    {Number(tr["P&L (%)"]).toFixed(2)}%
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Streamlit KPI Metrics Rows */}
+                {skipAlloc ? (
+                  <div className="st-metrics-grid">
+                    <div className="st-metric">
+                      <div className="st-metric-label">Total Executed Trades</div>
+                      <div className="st-metric-value">{validTrades.length}</div>
+                    </div>
+                    <div className="st-metric">
+                      <div className="st-metric-label">Traded Assets</div>
+                      <div className="st-metric-value">{uniqueTickers}</div>
+                    </div>
+                    <div className="st-metric">
+                      <div className="st-metric-label">Win Rate</div>
+                      <div className="st-metric-value">{winRate.toFixed(1)}%</div>
+                    </div>
+                    <div className="st-metric">
+                      <div className="st-metric-label">Cumulative Net P&amp;L</div>
+                      <div
+                        className="st-metric-value"
+                        style={{
+                          color: cumulativeSumPct >= 0 ? "var(--st-green)" : "var(--st-red)",
+                        }}
+                      >
+                        {cumulativeSumPct.toFixed(2)}%
+                      </div>
+                    </div>
+                    {bestTrade && (
+                      <div className="st-metric" title={`Ticker: ${bestTrade.Ticker}`}>
+                        <div className="st-metric-label">Best Trade</div>
+                        <div className="st-metric-value" style={{ color: "var(--st-green)" }}>
+                          {Number(bestTrade["P&L (%)"]).toFixed(2)}%
+                        </div>
+                        <div className="st-metric-help">Ticker: {bestTrade.Ticker}</div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    <div className="st-metrics-grid">
+                      <div className="st-metric">
+                        <div className="st-metric-label">Starting Capital</div>
+                        <div className="st-metric-value">
+                          {Number(summary?.["Starting Capital"] ?? 0).toLocaleString("en-IN", {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </div>
+                      </div>
+                      <div className="st-metric">
+                        <div className="st-metric-label">Ending Portfolio Value</div>
+                        <div className="st-metric-value">
+                          {Number(summary?.["Ending Portfolio Value"] ?? 0).toLocaleString(
+                            "en-IN",
+                            {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            }
+                          )}
+                        </div>
+                      </div>
+                      <div className="st-metric">
+                        <div className="st-metric-label">Net Profit / Loss</div>
+                        <div
+                          className="st-metric-value"
+                          style={{
+                            color:
+                              Number(summary?.["Net Profit ()"] ?? 0) >= 0
+                                ? "var(--st-green)"
+                                : "var(--st-red)",
+                          }}
+                        >
+                          {Number(summary?.["Net Profit ()"] ?? 0).toLocaleString("en-IN", {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </div>
+                      </div>
+                      <div className="st-metric">
+                        <div className="st-metric-label">Unrealized P&amp;L</div>
+                        <div className="st-metric-value">
+                          {Number(summary?.["Unrealized P&L ()"] ?? 0).toLocaleString("en-IN", {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </div>
+                      </div>
+                      <div className="st-metric">
+                        <div className="st-metric-label">Portfolio Net Return</div>
+                        <div
+                          className="st-metric-value"
+                          style={{
+                            color:
+                              Number(summary?.["Portfolio Return (%)"] ?? 0) >= 0
+                                ? "var(--st-green)"
+                                : "var(--st-red)",
+                          }}
+                        >
+                          {Number(summary?.["Portfolio Return (%)"] ?? 0).toFixed(2)}%
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="st-metrics-grid">
+                      <div className="st-metric">
+                        <div className="st-metric-label">Total Executed Trades</div>
+                        <div className="st-metric-value">{validTrades.length}</div>
+                      </div>
+                      <div className="st-metric">
+                        <div className="st-metric-label">Traded Assets</div>
+                        <div className="st-metric-value">{uniqueTickers}</div>
+                      </div>
+                      <div className="st-metric">
+                        <div className="st-metric-label">Win Rate</div>
+                        <div className="st-metric-value">{winRate.toFixed(1)}%</div>
+                      </div>
+                      <div className="st-metric">
+                        <div className="st-metric-label">Current Idle Cash</div>
+                        <div className="st-metric-value">
+                          {Number(summary?.["Idle Cash"] ?? 0).toLocaleString("en-IN", {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </div>
+                      </div>
+                      {bestTrade && (
+                        <div className="st-metric" title={`Ticker: ${bestTrade.Ticker}`}>
+                          <div className="st-metric-label">Best Trade</div>
+                          <div className="st-metric-value" style={{ color: "var(--st-green)" }}>
+                            {Number(bestTrade["P&L (%)"]).toFixed(2)}%
+                          </div>
+                          <div className="st-metric-help">Ticker: {bestTrade.Ticker}</div>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {/* Recharts Price & Equity Charts */}
+                {activeItem && (
+                  <div className="st-panel">
+                    <div
+                      className="row"
+                      style={{ justifyContent: "space-between", marginBottom: 12 }}
+                    >
+                      <h3 style={{ margin: 0, fontSize: "1rem", fontWeight: 700 }}>
+                        <span className="mono">{activeItem.ticker}</span> Price &amp; Equity Curve
+                      </h3>
+                      {items.length > 1 && (
+                        <div className="segmented-control segmented-control--inline">
+                          {items.map((it, idx) => (
+                            <button
+                              key={it.ticker}
+                              type="button"
+                              className={`segmented-btn ${
+                                idx === selectedTickerIdx ? "active" : ""
+                              }`}
+                              onClick={() => setSelectedTickerIdx(idx)}
+                            >
+                              {it.ticker}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {!activeItem.data_found || !activeItem.results ? (
+                      <div className="st-alert st-alert-warn">
+                        <AlertTriangleIcon className="st-alert-icon" />
+                        <div className="st-alert-content">
+                          No historical data found for {activeItem.ticker}.
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="row" style={{ marginBottom: 14, gap: 8 }}>
+                          <span className="badge">Trades: {activeItem.results.total_trades}</span>
+                          <span className="badge">Win Rate: {activeItem.results.win_rate.toFixed(1)}%</span>
+                          <span
+                            className={`badge ${
+                              activeItem.results.cumulative_pnl >= 0 ? "badge-ok" : "badge-err"
+                            }`}
+                          >
+                            Cum. P&amp;L: {activeItem.results.cumulative_pnl.toFixed(2)}%
+                          </span>
+                          <span className="badge">Max DD: {activeItem.results.max_drawdown.toFixed(2)}%</span>
+                          <span className="badge">Sharpe: {activeItem.results.sharpe_ratio.toFixed(2)}</span>
+                        </div>
+
+                        <div className="st-grid-2">
+                          <div>
+                            <div className="st-label">
+                              Close Price ({activeItem.record_count} bars)
+                            </div>
+                            <div style={{ width: "100%", height: 235 }}>
+                              <ResponsiveContainer>
+                                <AreaChart data={activeItem.ohlcv}>
+                                  <defs>
+                                    <linearGradient id="priceAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                                      <stop offset="5%" stopColor={chartColors.priceStroke} stopOpacity={0.32} />
+                                      <stop offset="95%" stopColor={chartColors.priceStroke} stopOpacity={0.02} />
+                                    </linearGradient>
+                                  </defs>
+                                  <CartesianGrid stroke={chartColors.grid} strokeDasharray="3 3" />
+                                  <XAxis
+                                    dataKey="Date"
+                                    stroke={chartColors.axis}
+                                    tick={{ fill: chartColors.axis, fontSize: 11 }}
+                                    minTickGap={30}
+                                  />
+                                  <YAxis
+                                    stroke={chartColors.axis}
+                                    tick={{ fill: chartColors.axis, fontSize: 11 }}
+                                    domain={["auto", "auto"]}
+                                  />
+                                  <Tooltip
+                                    contentStyle={{
+                                      background: chartColors.tooltipBg,
+                                      border: `1px solid ${chartColors.tooltipBorder}`,
+                                      borderRadius: 10,
+                                      color: chartColors.tooltipText,
+                                      fontSize: 12,
+                                      boxShadow: "var(--shadow-md)",
+                                    }}
+                                  />
+                                  <Area
+                                    type="monotone"
+                                    dataKey="Close"
+                                    stroke={chartColors.priceStroke}
+                                    strokeWidth={2}
+                                    fill="url(#priceAreaGrad)"
+                                  />
+                                </AreaChart>
+                              </ResponsiveContainer>
+                            </div>
+                          </div>
+
+                          <div>
+                            <div className="st-label">Strategy Equity Index (Base 100)</div>
+                            {equitySeries.length === 0 ? (
+                              <div className="st-caption">
+                                No trades executed for {activeItem.ticker}.
+                              </div>
+                            ) : (
+                              <div style={{ width: "100%", height: 235 }}>
+                                <ResponsiveContainer>
+                                  <AreaChart data={equitySeries}>
+                                    <defs>
+                                      <linearGradient id="equityAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                                        <stop offset="5%" stopColor={chartColors.equityStroke} stopOpacity={0.32} />
+                                        <stop offset="95%" stopColor={chartColors.equityStroke} stopOpacity={0.02} />
+                                      </linearGradient>
+                                    </defs>
+                                    <CartesianGrid stroke={chartColors.grid} strokeDasharray="3 3" />
+                                    <XAxis
+                                      dataKey="label"
+                                      stroke={chartColors.axis}
+                                      tick={{ fill: chartColors.axis, fontSize: 11 }}
+                                      minTickGap={20}
+                                    />
+                                    <YAxis
+                                      stroke={chartColors.axis}
+                                      tick={{ fill: chartColors.axis, fontSize: 11 }}
+                                      domain={["auto", "auto"]}
+                                    />
+                                    <Tooltip
+                                      contentStyle={{
+                                        background: chartColors.tooltipBg,
+                                        border: `1px solid ${chartColors.tooltipBorder}`,
+                                        borderRadius: 10,
+                                        color: chartColors.tooltipText,
+                                        fontSize: 12,
+                                        boxShadow: "var(--shadow-md)",
+                                      }}
+                                    />
+                                    <Area
+                                      type="monotone"
+                                      dataKey="equity"
+                                      stroke={chartColors.equityStroke}
+                                      strokeWidth={2}
+                                      fill="url(#equityAreaGrad)"
+                                    />
+                                  </AreaChart>
+                                </ResponsiveContainer>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* Consolidated Trade Ledger */}
+                <h3 style={{ margin: "1.25rem 0 0.6rem", fontSize: "1.05rem", fontWeight: 700 }}>
+                  Consolidated Trade Ledger
+                </h3>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Ticker</th>
+                        <th>Entry Date</th>
+                        <th>Entry Price</th>
+                        <th>Exit Date</th>
+                        <th>Exit Price</th>
+                        <th>Exit Reason</th>
+                        <th>Status</th>
+                        {!skipAlloc && <th>Allocated</th>}
+                        {!skipAlloc && <th>P&amp;L</th>}
+                        <th>P&amp;L (%)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {allTrades.map((tr, i) => {
+                        const statusStr = String(tr.Status || "");
+                        const statusBadgeClass = statusStr.includes("Skipped")
+                          ? "badge-warn"
+                          : statusStr === "Still Holding"
+                          ? "badge-info"
+                          : "badge-ok";
+                        return (
+                          <tr key={`${tr.Ticker}-${tr["Entry Date"]}-${i}`}>
+                            <td>
+                              <strong className="mono">{tr.Ticker}</strong>
+                            </td>
+                            <td>{tr["Entry Date"]}</td>
+                            <td>{Number(tr["Entry Price"]).toFixed(2)}</td>
+                            <td>{tr["Exit Date"]}</td>
+                            <td>{Number(tr["Exit Price"]).toFixed(2)}</td>
+                            <td>{tr["Exit Reason"] || "-"}</td>
+                            <td>
+                              <span className={`badge ${statusBadgeClass}`}>{tr.Status}</span>
+                            </td>
+                            {!skipAlloc && (
+                              <td>
+                                {Number(tr["Allocated ()"] ?? 0).toLocaleString("en-IN", {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}
+                              </td>
+                            )}
+                            {!skipAlloc && (
+                              <td
+                                style={{
+                                  color:
+                                    Number(tr["P&L ()"] ?? 0) >= 0
+                                      ? "var(--positive)"
+                                      : "var(--negative)",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {Number(tr["P&L ()"] ?? 0).toLocaleString("en-IN", {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}
+                              </td>
+                            )}
+                            <td
+                              style={{
+                                color:
+                                  tr["P&L (%)"] >= 0 ? "var(--positive)" : "var(--negative)",
+                                fontWeight: 600,
+                              }}
+                            >
+                              {Number(tr["P&L (%)"]).toFixed(2)}%
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </section>
+        )}
+      </main>
+
+      {saveModalOpen && (
+        <SaveStrategyModal
+          buyRule={state.buyRule}
+          sellRule={state.sellRule}
+          defaultTickers={state.tickers}
+          onClose={() => setSaveModalOpen(false)}
+          onSaved={(msg) => {
+            setNotice(msg);
+            onStrategySaved();
+          }}
+        />
       )}
     </div>
   );

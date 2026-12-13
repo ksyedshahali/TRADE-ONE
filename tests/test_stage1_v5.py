@@ -56,6 +56,11 @@ def test_alembic_upgrade_0003_on_temp_sqlite(tmp_path):
         assert "KiteApiSecretEncrypted" in cols
         assert "AutoTradeEnabled" in cols
         assert "AutoTradeMode" in cols
+        assert "AutoTradeWatchlist" in cols
+        assert "AutoTradeStrategyID" in cols
+        assert "AutoTradeMarket" in cols
+        assert "LastWatchlistScanAt" in cols
+        assert "LastWatchlistScanJson" in cols
     finally:
         eng.dispose()
 
@@ -198,12 +203,14 @@ def test_scheduler_cron_paper_live_zero_ghost_trades_and_admin_trigger(isolated_
     import services.broker_service.main as broker_main
     import gateway.main as gateway_main
 
-    # 1. Verify APScheduler triggers at 08:40 Asia/Kolkata Mon-Fri
+    # 1. Verify APScheduler triggers at 08:40 Asia/Kolkata Mon-Fri + daily watchlist scans
     sched = create_scheduler(lambda: None)
     job = sched.get_job("tradeone_premarket_autotrade")
     assert job is not None
     assert str(job.trigger.timezone) == "Asia/Kolkata"
     assert "08:40" in str(job.trigger) or "hour='8', minute='40'" in str(job.trigger)
+    assert sched.get_job("tradeone_watchlist_nightly_refresh") is not None
+    assert sched.get_job("tradeone_watchlist_premarket_scan") is not None
 
     # 2. Verify zero-eval custom BUY & SELL rule signal evaluation
     dates = [datetime.date(2026, 1, 1) + datetime.timedelta(days=i) for i in range(15)]
@@ -408,4 +415,281 @@ def test_scheduler_cron_paper_live_zero_ghost_trades_and_admin_trigger(isolated_
         assert allowed.json()["users_scanned"] == 0
     finally:
         gateway_main._proxy = orig_proxy
+        broker_main.app.dependency_overrides.clear()
+
+
+def test_user_scan_now_honors_saved_strategy_paper_mode_and_tenant_isolation(isolated_stage1_db, monkeypatch):
+    _, TestSessionLocal = isolated_stage1_db
+    from shared.database import get_db
+    from shared.models import TradeLog, User, UserStrategy
+    from shared.security import create_access_token, hash_password
+    import services.broker_service.main as broker_main
+    import services.broker_service.scheduler as broker_scheduler
+
+    with TestSessionLocal() as db:
+        u_paper = User(
+            Username="scan_paper",
+            Email="scan_paper@t.local",
+            PasswordHash=hash_password("Pass123!"),
+            Role="user",
+            AutoTradeEnabled=False,
+            AutoTradeMode="PAPER",
+        )
+        u_other = User(
+            Username="scan_other",
+            Email="scan_other@t.local",
+            PasswordHash=hash_password("Pass123!"),
+            Role="user",
+            AutoTradeEnabled=False,
+            AutoTradeMode="LIVE",
+        )
+        db.add_all([u_paper, u_other])
+        db.commit()
+        db.refresh(u_paper)
+        db.refresh(u_other)
+
+        strat_paper = UserStrategy(
+            UserID=u_paper.UserID,
+            Ticker="TCS",
+            StrategyName="Custom Momentum",
+            BuyRule="Close > SMA(20)",
+            SellRule="Close < SMA(20)",
+        )
+        strat_other = UserStrategy(
+            UserID=u_other.UserID,
+            Ticker="INFY",
+            StrategyName="Other Rule",
+            BuyRule="Close > SMA(9)",
+            SellRule="Close < SMA(9)",
+        )
+        db.add_all([strat_paper, strat_other])
+        db.commit()
+        db.refresh(strat_paper)
+        db.refresh(strat_other)
+
+        u_paper_id, strat_paper_id, strat_other_id = u_paper.UserID, strat_paper.StrategyID, strat_other.StrategyID
+
+    tok_paper = create_access_token(u_paper_id, "scan_paper", "user")
+
+    captured_payloads = []
+
+    def fake_eval(payload):
+        captured_payloads.append(payload)
+        return {
+            "strategy_name": payload["strategy_name"],
+            "items": [
+                {
+                    "ticker": t,
+                    "data_found": True,
+                    "close": 3500.0,
+                    "limit_price": 3500.0,
+                    "buy_signal": True,
+                    "sell_signal": False,
+                    "reason": "BUY: Close > SMA(20)",
+                }
+                for t in payload["tickers"]
+            ],
+        }
+
+    def override_get_db():
+        db = TestSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    monkeypatch.setattr(broker_main, "init_db", lambda: None)
+    monkeypatch.setattr(broker_main.settings, "ENABLE_AUTO_TRADE_SCHEDULER", False)
+    monkeypatch.setattr(broker_scheduler, "_default_signal_evaluator", fake_eval)
+    broker_main.app.dependency_overrides[get_db] = override_get_db
+
+    try:
+        client = TestClient(broker_main.app)
+
+        # 1. Tenant isolation: cannot scan using another user's strategy_id
+        forbid = client.post(
+            "/broker/scan-now",
+            headers={"Authorization": f"Bearer {tok_paper}"},
+            json={"tickers": ["TCS"], "strategy_id": strat_other_id, "auto_execute": True},
+        )
+        assert forbid.status_code == 404
+
+        # 2. Dry-run scan evaluates user's saved BuyRule/SellRule without writing TradeLog
+        dry = client.post(
+            "/broker/scan-now",
+            headers={"Authorization": f"Bearer {tok_paper}"},
+            json={"tickers": ["TCS"], "strategy_id": strat_paper_id, "auto_execute": False},
+        )
+        assert dry.status_code == 200
+        assert dry.json()["mode"] == "PAPER"
+        assert len(dry.json()["buy_candidates"]) == 1
+        assert dry.json()["executions"][0]["executed"] is False
+        assert captured_payloads[-1]["buy_rule"] == "Close > SMA(20)"
+
+        with TestSessionLocal() as db:
+            assert db.query(TradeLog).filter(TradeLog.UserID == u_paper_id).count() == 0
+
+        # 3. Auto-execute in PAPER mode creates PAPER order even when AutoTradeEnabled=False
+        paper_exec = client.post(
+            "/broker/scan-now",
+            headers={"Authorization": f"Bearer {tok_paper}"},
+            json={"tickers": ["TCS"], "strategy_id": strat_paper_id, "auto_execute": True, "quantity": 2},
+        )
+        assert paper_exec.status_code == 200
+        body = paper_exec.json()
+        assert body["executions"][0]["executed"] is True
+        assert body["executions"][0]["mode"] == "PAPER"
+        assert body["executions"][0]["order_id"].startswith("PAPER-")
+
+        with TestSessionLocal() as db:
+            logs = db.query(TradeLog).filter(TradeLog.UserID == u_paper_id).all()
+            assert len(logs) == 1
+            assert logs[0].Status == "Paper Executed"
+            assert logs[0].BrokerOrderID == body["executions"][0]["order_id"]
+    finally:
+        broker_main.app.dependency_overrides.clear()
+
+
+def test_listing_month_december_breakout_and_per_user_watchlist_isolation(isolated_stage1_db, monkeypatch):
+    _, TestSessionLocal = isolated_stage1_db
+    from shared.database import get_db
+    from shared.models import User, UserStrategy
+    from shared.security import create_access_token, hash_password
+    from services.engine_service.custom_strategy import evaluate_latest_custom_signals
+    from services.broker_service.scheduler import run_daily_watchlist_scans, warm_watchlist_caches
+    import services.broker_service.main as broker_main
+    import services.broker_service.scheduler as broker_scheduler
+
+    # 1. Verify Nov 19 listing month high ($115.10) -> Dec 3 breakout triggers BUY + 5% Limit Price
+    nov_dates = [datetime.date(2026, 11, d) for d in (19, 20, 23, 24, 25, 27, 30)]
+    dec_dates = [datetime.date(2026, 12, d) for d in (1, 2, 3)]
+    all_dates = nov_dates + dec_dates
+    highs = [108.0, 112.0, 115.10, 113.5, 111.0, 112.5, 114.0, 114.5, 115.0, 118.2]
+    closes = [105.0, 110.0, 114.0, 112.0, 110.5, 111.8, 113.0, 113.9, 114.8, 117.5]
+    df_ipo = pd.DataFrame(
+        {
+            "Open": closes,
+            "High": highs,
+            "Low": [c - 2.0 for c in closes],
+            "Close": closes,
+            "Volume": [500000] * len(all_dates),
+        },
+        index=all_dates,
+    )
+    buy_rule = "Close Is Greater Than (>) Listing Month High AND Arm Limit Order (5% Zone) Tomorrow"
+    sell_rule = "Lock Ticker on 50% Profit OR Close Is Less Than (<) Listing Month High"
+    sig = evaluate_latest_custom_signals(df_ipo, buy_rule, sell_rule)
+    assert sig["buy_signal"] is True
+    assert sig["sell_signal"] is False
+    assert sig["signal_date"] == "2026-12-03"
+    assert sig["limit_price"] == round(115.10 * 1.05, 2)
+    assert "Listing Month High" in sig["buy_reason"]
+
+    # 2. Verify multi-tenant watchlist persistence, GET /broker/watchlist/signals, and targeted cache warming
+    with TestSessionLocal() as db:
+        u1 = User(Username="wl_user1", Email="wl1@t.local", PasswordHash=hash_password("Pass123!"), Role="user")
+        u2 = User(Username="wl_user2", Email="wl2@t.local", PasswordHash=hash_password("Pass123!"), Role="user")
+        db.add_all([u1, u2])
+        db.commit()
+        db.refresh(u1)
+        db.refresh(u2)
+        s1 = UserStrategy(UserID=u1.UserID, Ticker="PORTFOLIO", StrategyName="IPO Breakout", BuyRule=buy_rule, SellRule=sell_rule)
+        s2 = UserStrategy(UserID=u2.UserID, Ticker="PORTFOLIO", StrategyName="U2 Strat", BuyRule="Close > SMA(9)", SellRule="Close < SMA(9)")
+        db.add_all([s1, s2])
+        db.commit()
+        db.refresh(s1)
+        db.refresh(s2)
+        u1_id, u2_id, s1_id, s2_id = u1.UserID, u2.UserID, s1.StrategyID, s2.StrategyID
+
+    tok1 = create_access_token(u1_id, "wl_user1", "user")
+    tok2 = create_access_token(u2_id, "wl_user2", "user")
+
+    eval_calls = []
+
+    def fake_eval(payload):
+        eval_calls.append(payload)
+        return {
+            "strategy_name": payload["strategy_name"],
+            "items": [
+                {
+                    "ticker": t,
+                    "data_found": True,
+                    "close": 117.5,
+                    "limit_price": 120.86,
+                    "signal_date": "2026-12-03",
+                    "buy_signal": t == "ANTP",
+                    "sell_signal": False,
+                    "buy_reason": "Close Is Greater Than (>) Listing Month High" if t == "ANTP" else "",
+                    "sell_reason": "",
+                    "reason": "BUY" if t == "ANTP" else "No signal",
+                }
+                for t in payload["tickers"]
+            ],
+        }
+
+    def override_get_db():
+        db = TestSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    monkeypatch.setattr(broker_main, "init_db", lambda: None)
+    monkeypatch.setattr(broker_main.settings, "ENABLE_AUTO_TRADE_SCHEDULER", False)
+    monkeypatch.setattr(broker_scheduler, "_default_signal_evaluator", fake_eval)
+    broker_main.app.dependency_overrides[get_db] = override_get_db
+    try:
+        client = TestClient(broker_main.app)
+
+        # User 2 cannot bind User 1's strategy in /broker/config
+        bad_cfg = client.put(
+            "/broker/config",
+            headers={"Authorization": f"Bearer {tok2}"},
+            json={"auto_trade_strategy_id": s1_id, "watchlist": ["INFY"]},
+        )
+        assert bad_cfg.status_code == 404
+
+        # User 1 scans US watchlist -> persists watchlist, strategy, market cleanly
+        scan1 = client.post(
+            "/broker/scan-now",
+            headers={"Authorization": f"Bearer {tok1}"},
+            json={"tickers": ["ANTP", "NVDA"], "strategy_id": s1_id, "auto_execute": False, "market": "US"},
+        )
+        assert scan1.status_code == 200
+        assert scan1.json()["watchlist"] == ["ANTP", "NVDA"]
+        assert scan1.json()["market"] == "US"
+        assert [c["ticker"] for c in scan1.json()["buy_candidates"]] == ["ANTP"]
+
+        # User 2 has independent empty watchlist until they configure their own
+        wl2 = client.get("/broker/watchlist/signals", headers={"Authorization": f"Bearer {tok2}"})
+        assert wl2.status_code == 200
+        assert wl2.json()["watchlist"] == []
+        assert wl2.json()["evaluated"] == []
+
+        # User 1 logs back in -> GET /broker/watchlist/signals evaluates only User 1's watchlist
+        wl1 = client.get("/broker/watchlist/signals", headers={"Authorization": f"Bearer {tok1}"})
+        assert wl1.status_code == 200
+        assert wl1.json()["watchlist"] == ["ANTP", "NVDA"]
+        assert [c["ticker"] for c in wl1.json()["buy_candidates"]] == ["ANTP"]
+        assert eval_calls[-1]["market"] == "US"
+        assert eval_calls[-1]["tickers"] == ["ANTP", "NVDA"]
+
+        # Cache warmer fetches ONLY tickers present in users' watchlists
+        warmed_pairs = []
+        with TestSessionLocal() as db:
+            res = warm_watchlist_caches(db, fetcher=lambda sym, mkt: warmed_pairs.append((sym, mkt)))
+        assert res == {"tickers_requested": 2, "warmed": 2}
+        assert sorted(warmed_pairs) == [("ANTP", "US"), ("NVDA", "US")]
+
+        # Daily scheduled watchlist scan runs for User 1 (has saved watchlist), skips User 2 (empty),
+        # and persists User 1's snapshot without leaking to User 2
+        with TestSessionLocal() as db:
+            daily_res = run_daily_watchlist_scans(db, signal_evaluator=fake_eval)
+            assert daily_res == {"users_scanned": 1, "tickers_evaluated": 2}
+            db_u1 = db.query(User).filter(User.UserID == u1_id).one()
+            db_u2 = db.query(User).filter(User.UserID == u2_id).one()
+            assert db_u1.LastWatchlistScanAt is not None
+            assert "ANTP" in (db_u1.LastWatchlistScanJson or "")
+            assert db_u2.LastWatchlistScanAt is None
+    finally:
         broker_main.app.dependency_overrides.clear()

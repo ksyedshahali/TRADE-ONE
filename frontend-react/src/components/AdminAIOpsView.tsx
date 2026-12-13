@@ -1,5 +1,17 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { AdminUserRow, AiOpsDiagnosis, ApiError, UserProfile, api } from "../api";
+import {
+  ActivityIcon,
+  AlertCircleIcon,
+  AlertTriangleIcon,
+  CheckCircleIcon,
+  InfoIcon,
+  RefreshIcon,
+  ShieldIcon,
+  SparklesIcon,
+  TrashIcon,
+  UserIcon,
+} from "./Icons";
 
 interface AdminAIOpsViewProps {
   currentUser: UserProfile;
@@ -27,6 +39,7 @@ export const AdminAIOpsView: React.FC<AdminAIOpsViewProps> = ({ currentUser }) =
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [userError, setUserError] = useState<string | null>(null);
+  const [userNotice, setUserNotice] = useState<string | null>(null);
 
   const [question, setQuestion] = useState(QUICK_PROMPTS[0].question);
   const [diagnosis, setDiagnosis] = useState<AiOpsDiagnosis | null>(null);
@@ -40,7 +53,7 @@ export const AdminAIOpsView: React.FC<AdminAIOpsViewProps> = ({ currentUser }) =
       const list = await api.getUsers();
       setUsers(list);
     } catch (err) {
-      setUserError(err instanceof ApiError ? err.message : "Could not load registered users.");
+      setUserError(err instanceof ApiError ? err.message : "Failed to load users.");
     } finally {
       setLoadingUsers(false);
     }
@@ -53,16 +66,23 @@ export const AdminAIOpsView: React.FC<AdminAIOpsViewProps> = ({ currentUser }) =
   }, [currentUser.Role, loadUsers]);
 
   if (currentUser.Role.toLowerCase() !== "admin") {
-    return <div className="alert alert-error">Administrator role required.</div>;
+    return (
+      <div className="st-alert st-alert-err">
+        <AlertCircleIcon className="st-alert-icon" />
+        <div className="st-alert-content">Administrator role required.</div>
+      </div>
+    );
   }
 
   async function handleDeleteUser(user: AdminUserRow) {
     setUserError(null);
+    setUserNotice(null);
     try {
       await api.deleteUser(user.UserID);
       setUsers((prev) => prev.filter((u) => u.UserID !== user.UserID));
+      setUserNotice(`User ${user.UserID} (${user.Username}) deleted.`);
     } catch (err) {
-      setUserError(err instanceof ApiError ? err.message : "Failed to delete user.");
+      setUserError(err instanceof ApiError ? err.message : "Error deleting user.");
     }
   }
 
@@ -83,21 +103,41 @@ export const AdminAIOpsView: React.FC<AdminAIOpsViewProps> = ({ currentUser }) =
   }
 
   return (
-    <div className="grid-2">
-      <div className="card">
+    <div className="st-grid-2">
+      <div className="st-panel">
         <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
-          <h3 style={{ margin: 0 }}>Registered Users ({users.length})</h3>
+          <h3 className="page-title" style={{ margin: 0, fontSize: "1.02rem" }}>
+            <UserIcon size={16} />
+            <span>Admin Console: Registered Users</span>
+            <span className="badge">{users.length}</span>
+          </h3>
           <button
             type="button"
             className="btn btn-sm"
             disabled={loadingUsers}
             onClick={() => void loadUsers()}
           >
-            {loadingUsers ? "Loading..." : "Refresh"}
+            <RefreshIcon size={13} />
+            <span>{loadingUsers ? "Loading..." : "Refresh"}</span>
           </button>
         </div>
 
-        {userError && <div className="alert alert-error">{userError}</div>}
+        <div className="st-caption" style={{ marginBottom: 12 }}>
+          Deleting a user cascades their saved strategies and trade logs.
+        </div>
+
+        {userError && (
+          <div className="st-alert st-alert-err">
+            <AlertCircleIcon className="st-alert-icon" />
+            <div className="st-alert-content">{userError}</div>
+          </div>
+        )}
+        {userNotice && (
+          <div className="st-alert st-alert-ok">
+            <CheckCircleIcon className="st-alert-icon" />
+            <div className="st-alert-content">{userNotice}</div>
+          </div>
+        )}
 
         <div className="table-wrap">
           <table>
@@ -114,19 +154,21 @@ export const AdminAIOpsView: React.FC<AdminAIOpsViewProps> = ({ currentUser }) =
             <tbody>
               {users.map((u) => (
                 <tr key={u.UserID}>
-                  <td>{u.UserID}</td>
-                  <td>{u.Username}</td>
+                  <td className="mono">#{u.UserID}</td>
+                  <td>
+                    <strong>{u.Username}</strong>
+                  </td>
                   <td>{u.Email}</td>
                   <td>
-                    <span
-                      className={`badge ${
-                        u.Role.toLowerCase() === "admin" ? "badge-ok" : ""
-                      }`}
-                    >
+                    <span className={`badge ${u.Role.toLowerCase() === "admin" ? "badge-info" : ""}`}>
                       {u.Role}
                     </span>
                   </td>
-                  <td>{u.KiteConnected ? "Yes" : "No"}</td>
+                  <td>
+                    <span className={`badge ${u.KiteConnected ? "badge-ok" : ""}`}>
+                      {u.KiteConnected ? "Yes" : "No"}
+                    </span>
+                  </td>
                   <td>
                     <button
                       type="button"
@@ -134,7 +176,8 @@ export const AdminAIOpsView: React.FC<AdminAIOpsViewProps> = ({ currentUser }) =
                       disabled={u.UserID === currentUser.UserID}
                       onClick={() => void handleDeleteUser(u)}
                     >
-                      Delete User
+                      <TrashIcon size={13} />
+                      <span>Delete User</span>
                     </button>
                   </td>
                 </tr>
@@ -144,8 +187,11 @@ export const AdminAIOpsView: React.FC<AdminAIOpsViewProps> = ({ currentUser }) =
         </div>
       </div>
 
-      <div className="card">
-        <h3 style={{ marginTop: 0 }}>Gemini AIOps Incident Copilot</h3>
+      <div className="st-panel">
+        <h3 className="page-title" style={{ marginTop: 0, marginBottom: 12, fontSize: "1.02rem" }}>
+          <SparklesIcon size={17} />
+          <span>Gemini AIOps Incident Copilot</span>
+        </h3>
         <div className="row" style={{ marginBottom: 12 }}>
           {QUICK_PROMPTS.map((item) => (
             <button
@@ -155,12 +201,18 @@ export const AdminAIOpsView: React.FC<AdminAIOpsViewProps> = ({ currentUser }) =
               disabled={diagnosing}
               onClick={() => void runDiagnosis(item.question)}
             >
-              {item.label}
+              <ActivityIcon size={13} />
+              <span>{item.label}</span>
             </button>
           ))}
         </div>
 
-        {aiopsError && <div className="alert alert-error">{aiopsError}</div>}
+        {aiopsError && (
+          <div className="st-alert st-alert-err">
+            <AlertCircleIcon className="st-alert-icon" />
+            <div className="st-alert-content">{aiopsError}</div>
+          </div>
+        )}
 
         <form
           onSubmit={(e) => {
@@ -178,13 +230,14 @@ export const AdminAIOpsView: React.FC<AdminAIOpsViewProps> = ({ currentUser }) =
             />
           </div>
           <button type="submit" className="btn btn-primary" disabled={diagnosing}>
-            {diagnosing ? "Diagnosing via Gemini Tools..." : "Diagnose Incident"}
+            <ShieldIcon size={15} />
+            <span>{diagnosing ? "Diagnosing via Gemini Tools..." : "Diagnose Incident"}</span>
           </button>
         </form>
 
         {diagnosis && (
           <div style={{ marginTop: 14 }}>
-            <div className="row" style={{ marginBottom: 8 }}>
+            <div className="row" style={{ marginBottom: 10 }}>
               <span className="muted">Tools called:</span>
               {diagnosis.tools_called.length === 0 ? (
                 <span className="badge">None</span>
@@ -197,22 +250,34 @@ export const AdminAIOpsView: React.FC<AdminAIOpsViewProps> = ({ currentUser }) =
               )}
             </div>
 
-            <div className="alert">
-              <strong>Summary:</strong> {diagnosis.summary}
+            <div className="st-alert st-alert-info">
+              <InfoIcon className="st-alert-icon" />
+              <div className="st-alert-content">
+                <strong>Summary:</strong> {diagnosis.summary}
+              </div>
             </div>
-            <div className="alert alert-warn">
-              <strong>Root Cause:</strong> {diagnosis.root_cause}
+            <div className="st-alert st-alert-warn">
+              <AlertTriangleIcon className="st-alert-icon" />
+              <div className="st-alert-content">
+                <strong>Root Cause:</strong> {diagnosis.root_cause}
+              </div>
             </div>
-            <div className="alert">
-              <strong>Evidence:</strong>
-              <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
-                {diagnosis.evidence.map((ev, idx) => (
-                  <li key={idx}>{ev}</li>
-                ))}
-              </ul>
+            <div className="st-alert">
+              <ActivityIcon className="st-alert-icon" />
+              <div className="st-alert-content">
+                <strong>Evidence:</strong>
+                <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
+                  {diagnosis.evidence.map((ev, idx) => (
+                    <li key={idx}>{ev}</li>
+                  ))}
+                </ul>
+              </div>
             </div>
-            <div className="alert alert-ok">
-              <strong>Recommended Fix:</strong> {diagnosis.recommended_fix}
+            <div className="st-alert st-alert-ok">
+              <CheckCircleIcon className="st-alert-icon" />
+              <div className="st-alert-content">
+                <strong>Recommended Fix:</strong> {diagnosis.recommended_fix}
+              </div>
             </div>
           </div>
         )}

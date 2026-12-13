@@ -21,14 +21,17 @@ def fetch_historical(
     interval: str = Query(default="1d"),
     from_listing: bool = Query(default=False),
 ):
-    df = get_historical_data(
-        ticker=ticker,
-        start_date=start_date,
-        end_date=end_date,
-        market=market,
-        interval=interval,
-        from_listing=from_listing,
-    )
+    try:
+        df = get_historical_data(
+            ticker=ticker,
+            start_date=start_date,
+            end_date=end_date,
+            market=market,
+            interval=interval,
+            from_listing=from_listing,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if df.empty:
         raise HTTPException(
             status_code=404,

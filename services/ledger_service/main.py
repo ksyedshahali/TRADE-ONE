@@ -5,8 +5,9 @@ from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from shared.database import check_db_connection, engine, get_db, init_db
-from shared.models import TradeLog, UserStrategy
+from shared.models import TradeLog, User, UserStrategy
 from shared.observability import attach_observability, setup_logging
+from shared.rule_parser import parse_rule_expression
 from shared.security import TokenUser, get_current_user
 from services.ledger_service.schemas import StrategyCreate, TradeLogCreate
 
@@ -51,6 +52,16 @@ def save_strategy(
 ):
     clean_name = strat_data.strategy_name.strip()
     ticker = (strat_data.ticker or "PORTFOLIO").strip().upper()
+
+    # Enforce the strict whitelist rule parser on saved strategies as well
+    try:
+        if strat_data.buy_rule and strat_data.buy_rule.strip() and strat_data.buy_rule.strip().lower() != "default":
+            parse_rule_expression(strat_data.buy_rule, "buy")
+        if strat_data.sell_rule and strat_data.sell_rule.strip() and strat_data.sell_rule.strip().lower() != "default":
+            parse_rule_expression(strat_data.sell_rule, "sell")
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
     is_named_rule = bool(strat_data.buy_rule or strat_data.sell_rule)
 
     if is_named_rule:
@@ -133,6 +144,10 @@ def delete_strategy(
     )
     if not strat:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategy not found")
+
+    user = db.query(User).filter(User.UserID == current_user.user_id).first()
+    if user is not None and getattr(user, "AutoTradeStrategyID", None) == strategy_id:
+        user.AutoTradeStrategyID = None
 
     db.delete(strat)
     db.commit()

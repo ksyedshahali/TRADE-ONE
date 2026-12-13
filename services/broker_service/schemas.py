@@ -1,6 +1,8 @@
 from typing import Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
+from shared.rule_parser import validate_ticker_symbol
+
 
 class BrokerTokenRequest(BaseModel):
     request_token: str = Field(..., min_length=1)
@@ -14,6 +16,11 @@ class OrderRequest(BaseModel):
     variety: Literal["regular", "amo", "REGULAR", "AMO"] = "regular"
     price: float = Field(default=0.0, ge=0.0)
 
+    @field_validator("ticker")
+    @classmethod
+    def _check_ticker(cls, v: str) -> str:
+        return validate_ticker_symbol(v)
+
 
 class BrokerConfigUpdate(BaseModel):
     kite_api_key: Optional[str] = Field(default=None, max_length=256)
@@ -21,6 +28,9 @@ class BrokerConfigUpdate(BaseModel):
     request_token: Optional[str] = Field(default=None, max_length=512)
     auto_trade_enabled: Optional[bool] = None
     auto_trade_mode: Optional[Literal["PAPER", "LIVE"]] = None
+    watchlist: Optional[list[str]] = None
+    auto_trade_strategy_id: Optional[int] = None
+    auto_trade_market: Optional[Literal["NSE", "BSE", "US"]] = None
     clear_credentials: bool = False
 
     @field_validator("auto_trade_mode", mode="before")
@@ -30,6 +40,18 @@ class BrokerConfigUpdate(BaseModel):
             return None
         return str(v).strip().upper()
 
+    @field_validator("auto_trade_market", mode="before")
+    @classmethod
+    def _normalize_market(cls, v):
+        if v is None:
+            return None
+        return str(v).strip().upper()
+
+    @field_validator("watchlist")
+    @classmethod
+    def _check_watchlist(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        return [validate_ticker_symbol(t) for t in v] if v is not None else None
+
 
 class BrokerConfigResponse(BaseModel):
     key_configured: bool
@@ -38,9 +60,40 @@ class BrokerConfigResponse(BaseModel):
     using_global_fallback: bool
     auto_trade_enabled: bool
     auto_trade_mode: Literal["PAPER", "LIVE"]
+    watchlist: list[str] = Field(default_factory=list)
+    auto_trade_strategy_id: Optional[int] = None
+    auto_trade_market: Literal["NSE", "BSE", "US"] = "NSE"
+    last_watchlist_scan_at: Optional[str] = None
 
 
 class ScheduledScanRequest(BaseModel):
     tickers: Optional[list[str]] = None
     quantity: int = Field(default=1, gt=0)
     user_id: Optional[int] = None
+
+    @field_validator("tickers")
+    @classmethod
+    def _check_tickers(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        return [validate_ticker_symbol(t) for t in v] if v is not None else None
+
+
+class UserScanRequest(BaseModel):
+    tickers: Optional[list[str]] = None
+    strategy_id: Optional[int] = None
+    auto_execute: bool = True
+    quantity: int = Field(default=1, gt=0)
+    variety: Literal["regular", "amo", "REGULAR", "AMO"] = "AMO"
+    market: Optional[Literal["NSE", "BSE", "US"]] = None
+    save_watchlist: bool = True
+
+    @field_validator("market", mode="before")
+    @classmethod
+    def _normalize_scan_market(cls, v):
+        if v is None:
+            return None
+        return str(v).strip().upper()
+
+    @field_validator("tickers")
+    @classmethod
+    def _check_tickers(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        return [validate_ticker_symbol(t) for t in v] if v is not None else None
