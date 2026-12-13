@@ -762,7 +762,25 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
               <div className="st-alert st-alert-warn">
                 <AlertTriangleIcon className="st-alert-icon" />
                 <div className="st-alert-content">
-                  No trades were triggered for any of the selected stocks.
+                  <div>No trades were triggered for any of the selected stocks.</div>
+                  {items.length > 0 && (
+                    <div className="row" style={{ marginTop: 8, gap: 6 }}>
+                      {items.map((it) => {
+                        const firstDt = it.ohlcv?.[0]?.Date;
+                        const lastDt = it.ohlcv?.[it.ohlcv.length - 1]?.Date;
+                        return it.data_found ? (
+                          <span key={it.ticker} className="badge">
+                            {it.ticker}: {it.record_count} bars
+                            {firstDt && lastDt ? ` (${firstDt} → ${lastDt})` : ""}
+                          </span>
+                        ) : (
+                          <span key={it.ticker} className="badge badge-err">
+                            {it.ticker}: No market data found
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (

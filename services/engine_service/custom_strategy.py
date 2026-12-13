@@ -290,6 +290,8 @@ def run_custom_strategy_backtest(
     buy_rule: str,
     sell_rule: str,
     is_intraday: bool = False,
+    initial_prev_row: Optional[pd.Series] = None,
+    initial_prev_date=None,
 ) -> dict:
     """Executes parsed custom BUY/SELL strategies and returns trades + per-ticker metrics."""
     buy_branches, sell_branches = validate_custom_rules(buy_rule, sell_rule)
@@ -308,8 +310,8 @@ def run_custom_strategy_backtest(
     rows = [df.iloc[i] for i in range(len(df))]
 
     for i, (curr_date, curr_row) in enumerate(zip(dates, rows)):
-        prev_row = rows[i - 1] if i > 0 else None
-        prev_date = dates[i - 1] if i > 0 else None
+        prev_row = rows[i - 1] if i > 0 else initial_prev_row
+        prev_date = dates[i - 1] if i > 0 else initial_prev_date
         open_p = float(curr_row["Open"])
         high_p = float(curr_row["High"])
         low_p = float(curr_row["Low"])

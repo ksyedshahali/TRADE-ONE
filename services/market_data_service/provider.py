@@ -149,6 +149,17 @@ def _fetch_from_yfinance(
     return df[df["Volume"] > 0].dropna()
 
 
+def _is_weekend_only_range(start_d: datetime.date, end_d: datetime.date) -> bool:
+    if start_d > end_d or (end_d - start_d).days > 4:
+        return False
+    cur = start_d
+    while cur <= end_d:
+        if cur.weekday() < 5:
+            return False
+        cur += datetime.timedelta(days=1)
+    return True
+
+
 def get_historical_data(
     ticker: str,
     start_date: Optional[datetime.date] = None,
@@ -261,8 +272,10 @@ def get_historical_data(
 
     cache_path = os.path.join(DATA_DIR, f"{ticker}.csv")
     df_cached = pd.DataFrame()
+    effective_end = min(end_date, datetime.date.today())
     fetch_start = min(start_date, datetime.date(2005, 1, 1)) if start_date else datetime.date(2005, 1, 1)
 
+    needs_earlier = False
     if os.path.exists(cache_path):
         try:
             df_cached = pd.read_csv(cache_path, index_col="DATE", parse_dates=True)
@@ -270,7 +283,7 @@ def get_historical_data(
             if not df_cached.empty:
                 needs_earlier = start_date is not None and start_date < df_cached.index[0]
                 last_date = df_cached.index[-1]
-                if not needs_earlier and last_date >= end_date:
+                if not needs_earlier and last_date >= effective_end:
                     _write_redis(redis_client, redis_key, df_cached)
                     MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="disk").inc()
                     return _slice_range(df_cached, start_date, end_date, False)
@@ -279,14 +292,20 @@ def get_historical_data(
             logger.warning(f"Disk cache corrupt for {ticker}, rebuilding: {exc}")
             df_cached = pd.DataFrame()
 
+    if not df_cached.empty and not needs_earlier and _is_weekend_only_range(fetch_start, effective_end):
+        _write_redis(redis_client, redis_key, df_cached)
+        MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="disk").inc()
+        return _slice_range(df_cached, start_date, end_date, False)
+
     df_new = pd.DataFrame()
-    if fetch_start <= end_date:
+    if fetch_start <= effective_end:
         try:
-            df_new = _fetch_from_nse(ticker, fetch_start, end_date)
+            df_new = _fetch_from_nse(ticker, fetch_start, effective_end)
         except Exception as exc:
             logger.warning(f"NSE fetch failed for {ticker}, attempting yfinance fallback: {exc}")
+        if df_new.empty:
             try:
-                df_new = _fetch_from_yfinance(ticker, fetch_start, end_date, suffix=".NS", interval="1d")
+                df_new = _fetch_from_yfinance(ticker, fetch_start, effective_end, suffix=".NS", interval="1d")
             except Exception as yf_exc:
                 logger.error(f"Both NSE and yfinance failed for {ticker}: {yf_exc}")
 

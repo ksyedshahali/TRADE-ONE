@@ -77,6 +77,39 @@ async def _fetch_ticker_df(
     return df
 
 
+def _estimate_warmup_days(req: BacktestRequest) -> int:
+    """Calculate calendar days needed before start_date so rolling/EMA indicators and crossovers warm up."""
+    if req.data_only or req.from_listing or req.start_date is None:
+        return 0
+
+    needed_bars = 2
+    if req.strategy_name == "SMA_9":
+        needed_bars = 15
+    elif req.strategy_name == "Custom":
+        buy_branches, sell_branches = validate_custom_rules(req.buy_rule, req.sell_rule)
+        for branch in buy_branches + sell_branches:
+            for comp in branch.comparisons:
+                for operand in (comp.left, comp.right):
+                    if operand.indicator:
+                        ind_type, window = operand.indicator
+                        req_bars = (window * 2) if ind_type == "EMA" else (window + 10)
+                        needed_bars = max(needed_bars, req_bars)
+                    elif operand.col_name in {"MACD_Line", "MACD_Signal", "MACD_Hist"}:
+                        needed_bars = max(needed_bars, 60)
+                    elif operand.col_name in {"Prev_Close", "Prev_High", "Prev_Low", "Prev_Volume"}:
+                        needed_bars = max(needed_bars, 5)
+
+    if req.interval in {"5m", "15m", "30m"}:
+        return 59
+    if req.interval == "1h":
+        return max(30, int(needed_bars / 5) + 15)
+    if req.interval == "1wk":
+        return needed_bars * 7 + 30
+    if req.interval == "1mo":
+        return needed_bars * 32 + 60
+    return int(needed_bars * 1.65) + 15
+
+
 async def _process_backtest_ticker(client: httpx.AsyncClient, ticker: str, req: BacktestRequest) -> dict:
     clean_ticker = ticker.strip().upper()
     is_intraday = req.interval in INTRADAY_INTERVALS
@@ -91,10 +124,17 @@ async def _process_backtest_ticker(client: httpx.AsyncClient, ticker: str, req: 
         )
     )
 
+    warmup_days = _estimate_warmup_days(req)
+    fetch_start_date = (
+        max(datetime.date(1995, 1, 1), req.start_date - datetime.timedelta(days=warmup_days))
+        if (not needs_listing_history and req.start_date is not None and warmup_days > 0)
+        else req.start_date
+    )
+
     df_full = await _fetch_ticker_df(
         client,
         clean_ticker,
-        start_date=None if needs_listing_history else req.start_date,
+        start_date=None if needs_listing_history else fetch_start_date,
         end_date=req.end_date,
         market=req.market,
         interval=req.interval,
@@ -118,15 +158,16 @@ async def _process_backtest_ticker(client: httpx.AsyncClient, ticker: str, req: 
         elif req.strategy_name == "Custom":
             df_full = prepare_custom_features(df_full, req.buy_rule or "", req.sell_rule or "")
 
-    # Slice to requested range (unless All History was chosen)
-    df_sliced = df_full.copy()
-    idx_dates = pd.to_datetime(df_sliced.index).date if is_intraday else df_sliced.index
-    mask = pd.Series(True, index=df_sliced.index)
+    # Slice to requested range (unless All History was chosen), preserving the bar right before start_date for Day-1 crossovers
+    idx_dates = pd.to_datetime(df_full.index).date if is_intraday else df_full.index
+    pre_slice = pd.DataFrame()
+    mask = pd.Series(True, index=df_full.index)
     if not req.from_listing and req.start_date is not None:
+        pre_slice = df_full.loc[idx_dates < req.start_date]
         mask &= idx_dates >= req.start_date
     if req.end_date is not None:
         mask &= idx_dates <= req.end_date
-    df_sliced = df_sliced.loc[mask].copy()
+    df_sliced = df_full.loc[mask].copy()
 
     if df_sliced.empty:
         return {
@@ -141,12 +182,16 @@ async def _process_backtest_ticker(client: httpx.AsyncClient, ticker: str, req: 
     if not req.data_only:
         BACKTESTS_TOTAL.labels(strategy=req.strategy_name, market=req.market).inc()
         if req.strategy_name == "Custom":
+            initial_prev_row = pre_slice.iloc[-1] if not pre_slice.empty else None
+            initial_prev_date = pre_slice.index[-1] if not pre_slice.empty else None
             results = run_custom_strategy_backtest(
                 df_sliced,
                 ticker=clean_ticker,
                 buy_rule=req.buy_rule or "",
                 sell_rule=req.sell_rule or "",
                 is_intraday=is_intraday,
+                initial_prev_row=initial_prev_row,
+                initial_prev_date=initial_prev_date,
             )
         else:
             results = run_backtest(df_sliced, ticker=clean_ticker, strategy_name=req.strategy_name)
