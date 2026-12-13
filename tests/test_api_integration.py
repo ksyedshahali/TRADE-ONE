@@ -103,6 +103,31 @@ def test_auth_and_ledger_tenant_isolation_and_cascade():
     forbid_resp = auth_client.get("/users", headers=trader_hdrs)
     assert forbid_resp.status_code == 403
 
+    # Invalid / gibberish / injection rules and traversal scopes rejected by ledger service
+    bad_strat_resp = ledger_client.post(
+        "/strategies",
+        json={
+            "ticker": "PORTFOLIO",
+            "strategy_name": "Bad Injection Rule",
+            "buy_rule": "dsgvSWGBWRS; import os",
+            "sell_rule": "Close < SMA(9)",
+        },
+        headers=trader_hdrs,
+    )
+    assert bad_strat_resp.status_code == 400
+
+    bad_scope_resp = ledger_client.post(
+        "/strategies",
+        json={
+            "ticker": "../../.env",
+            "strategy_name": "Bad Scope",
+            "buy_rule": "Close > SMA(9)",
+            "sell_rule": "Close < SMA(9)",
+        },
+        headers=trader_hdrs,
+    )
+    assert bad_scope_resp.status_code == 422
+
     # Admin deletes trader1 -> FK cascade cleans up strategies & trades
     admin_login = auth_client.post("/token", data={"username": "admin", "password": "Admin@123"})
     admin_hdrs = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}

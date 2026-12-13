@@ -277,12 +277,17 @@ async def _evaluate_one_signal(client: httpx.AsyncClient, ticker: str, req: Sign
             "data_found": False,
             "close": None,
             "limit_price": None,
+            "signal_date": None,
             "buy_signal": False,
             "sell_signal": False,
+            "buy_reason": "",
+            "sell_reason": "",
             "reason": "No market data found",
         }
 
     close_p = round(float(df["Close"].iloc[-1]), 2)
+    last_idx = df.index[-1]
+    signal_date = last_idx.isoformat()[:10] if hasattr(last_idx, "isoformat") else str(last_idx)[:10]
     pos = req.open_positions.get(clean_ticker)
     entry_price = pos.entry_price if pos else None
     entry_date = pos.entry_date if pos else None
@@ -300,8 +305,11 @@ async def _evaluate_one_signal(client: httpx.AsyncClient, ticker: str, req: Sign
             "data_found": True,
             "close": close_p,
             "limit_price": res["limit_price"],
+            "signal_date": res.get("signal_date") or signal_date,
             "buy_signal": res["buy_signal"],
             "sell_signal": res["sell_signal"],
+            "buy_reason": res.get("buy_reason", ""),
+            "sell_reason": res.get("sell_reason", ""),
             "reason": res["reason"],
         }
 
@@ -313,17 +321,24 @@ async def _evaluate_one_signal(client: httpx.AsyncClient, ticker: str, req: Sign
         buy_sig = bool(pd.notna(lm_high) and float(curr["Close"]) > float(lm_high))
         limit_price = round(float(lm_high) * 1.05, 2) if pd.notna(lm_high) else close_p
         sell_sig = False
+        sell_reason = ""
         if entry_price and entry_price > 0 and float(curr["High"]) >= entry_price * 1.5:
             sell_sig = True
+            sell_reason = "Lock Ticker on 50% Profit"
         elif pd.notna(sma_9) and float(curr["Close"]) < float(sma_9):
             sell_sig = True
+            sell_reason = "Close Is Less Than (<) SMA(9)"
+        buy_reason = "Close Is Greater Than (>) Listing Month High" if buy_sig else ""
         return {
             "ticker": clean_ticker,
             "data_found": True,
             "close": close_p,
             "limit_price": limit_price,
+            "signal_date": signal_date,
             "buy_signal": buy_sig,
             "sell_signal": sell_sig,
+            "buy_reason": buy_reason,
+            "sell_reason": sell_reason,
             "reason": "Listing_Month preset evaluation",
         }
 
@@ -335,8 +350,11 @@ async def _evaluate_one_signal(client: httpx.AsyncClient, ticker: str, req: Sign
         "data_found": True,
         "close": close_p,
         "limit_price": close_p,
+        "signal_date": signal_date,
         "buy_signal": sig == "BUY",
         "sell_signal": sig == "SELL",
+        "buy_reason": "Close > SMA(9)" if sig == "BUY" else "",
+        "sell_reason": "Close < SMA(9)" if sig == "SELL" else "",
         "reason": f"SMA_9 signal={sig}",
     }
 

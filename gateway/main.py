@@ -108,6 +108,7 @@ class ScanAndExecuteRequest(BaseModel):
     auto_execute: bool = True
     quantity: int = Field(default=1, gt=0)
     variety: str = "AMO"
+    strategy_id: Optional[int] = None
 
 
 @app.post("/api/orchestrator/scan-and-execute")
@@ -117,13 +118,38 @@ async def scan_and_execute(
     current_user: TokenUser = Depends(get_current_user),
 ):
     """
-    1. Calls Engine Service (:8003) to scan tickers.
-    2. Checks real Kite Broker connection status (:8004) BEFORE placing orders.
-    3. Places order via Broker Service (:8004).
-    4. ONLY logs trade into Ledger Service (:8005) if Broker confirms an order_id.
+    1. When strategy_id is specified, delegates to Broker Service /broker/scan-now
+       (evaluates saved Buy/Sell rules + open positions and honors PAPER/LIVE).
+    2. Otherwise scans tickers via Engine Service (:8003), checks user's PAPER/LIVE mode
+       and Kite status (:8004), and ONLY logs confirmed PAPER or LIVE orders to Ledger (:8005).
     """
     auth_header = {"Authorization": request.headers.get("authorization", "")}
     async with httpx.AsyncClient(timeout=60.0) as client:
+        if req.strategy_id is not None:
+            scan_now_resp = await client.post(
+                f"{settings.BROKER_SERVICE_URL}/broker/scan-now",
+                json={
+                    "tickers": req.tickers,
+                    "strategy_id": req.strategy_id,
+                    "auto_execute": req.auto_execute,
+                    "quantity": req.quantity,
+                    "variety": req.variety,
+                },
+                headers=auth_header,
+            )
+            if scan_now_resp.status_code != 200:
+                detail = scan_now_resp.json().get("detail", "Broker scan failed")
+                raise HTTPException(status_code=scan_now_resp.status_code, detail=detail)
+            data = scan_now_resp.json()
+            return {
+                "kite_connected": data.get("kite_connected", False),
+                "mode": data.get("mode", "PAPER"),
+                "scanned": data.get("evaluated", []),
+                "buy_candidates": data.get("buy_candidates", []),
+                "sell_candidates": data.get("sell_candidates", []),
+                "executions": data.get("executions", []),
+            }
+
         # Step 1: Scan via Engine Service
         scan_resp = await client.post(
             f"{settings.ENGINE_SERVICE_URL}/engine/scan",
@@ -134,7 +160,14 @@ async def scan_and_execute(
         scan_data = scan_resp.json()
         candidates = scan_data.get("buy_candidates", [])
 
-        # Step 2: Check real Broker status
+        # Step 2: Check real Broker status & user's PAPER/LIVE execution mode
+        cfg_resp = await client.get(f"{settings.BROKER_SERVICE_URL}/broker/config", headers=auth_header)
+        auto_mode = "LIVE"
+        if cfg_resp.status_code == 200:
+            auto_mode = str(cfg_resp.json().get("auto_trade_mode", "PAPER")).strip().upper()
+            if auto_mode not in ("PAPER", "LIVE"):
+                auto_mode = "PAPER"
+
         status_resp = await client.get(f"{settings.BROKER_SERVICE_URL}/broker/status", headers=auth_header)
         kite_connected = status_resp.status_code == 200 and status_resp.json().get("connected", False)
 
@@ -144,6 +177,38 @@ async def scan_and_execute(
             close_price = float(cand["close"])
             if not req.auto_execute:
                 executions.append({"ticker": ticker, "executed": False, "reason": "Dry-run scan only"})
+                continue
+
+            if auto_mode == "PAPER":
+                import uuid
+
+                paper_id = f"PAPER-{uuid.uuid4().hex[:12].upper()}"
+                trade_payload = {
+                    "broker_order_id": paper_id,
+                    "ticker": ticker,
+                    "entry_date": datetime.date.today().isoformat(),
+                    "entry_price": close_price,
+                    "exit_date": None,
+                    "exit_price": None,
+                    "pnl": None,
+                    "bars_held": 0,
+                    "order_status": f"PAPER ({req.variety} BUY)",
+                    "status": "Paper Executed",
+                }
+                await client.post(
+                    f"{settings.LEDGER_SERVICE_URL}/trades",
+                    json=trade_payload,
+                    headers=auth_header,
+                )
+                executions.append(
+                    {
+                        "ticker": ticker,
+                        "executed": True,
+                        "mode": "PAPER",
+                        "order_id": paper_id,
+                        "price": close_price,
+                    }
+                )
                 continue
 
             if not kite_connected:
@@ -156,7 +221,7 @@ async def scan_and_execute(
                 )
                 continue
 
-            # Step 3: Place order via Broker Service
+            # Step 3: Place LIVE order via Broker Service
             order_payload = {
                 "ticker": ticker,
                 "transaction_type": "BUY",
@@ -195,10 +260,19 @@ async def scan_and_execute(
                 json=trade_payload,
                 headers=auth_header,
             )
-            executions.append({"ticker": ticker, "executed": True, "order_id": order_id, "price": close_price})
+            executions.append(
+                {
+                    "ticker": ticker,
+                    "executed": True,
+                    "mode": "LIVE",
+                    "order_id": order_id,
+                    "price": close_price,
+                }
+            )
 
     return {
         "kite_connected": kite_connected,
+        "mode": auto_mode,
         "scanned": scan_data.get("scanned", []),
         "buy_candidates": candidates,
         "executions": executions,

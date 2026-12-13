@@ -146,3 +146,85 @@ def test_portfolio_capital_allocation_and_advanced_indicators():
     assert alloc_trades[0]["Allocated ()"] == 50000.0
     assert alloc_trades[0]["P&L ()"] == 10000.0
     assert summary["Net Profit ()"] == 5000.0
+
+
+def test_strict_whitelist_rule_parser_and_ticker_validation():
+    import pytest
+    from shared.rule_parser import parse_rule_expression, validate_ticker_scope, validate_ticker_symbol
+
+    # Reject RCE/code injection, gibberish, unsupported punctuation, and dangling connectors
+    bad_rules = [
+        "__import__('os').system('rm -rf /')",
+        "exec('import os')",
+        "eval('1+1')",
+        "dsgvSWGBWRS",
+        "eafaEvAva",
+        "Close > SMA(20), Open > 10",
+        "Close > SMA(20) AND",
+        "AND Close > SMA(20)",
+        "Close > SMA(20) OR ",
+        "OR Close < SMA(20)",
+        "Close > SMA(20) OR AND Close < SMA(20)",
+        "(Close > SMA(20)",
+        "Close > SMA(20))",
+        "()",
+        "!ls",
+    ]
+    for bad in bad_rules:
+        with pytest.raises(ValueError):
+            parse_rule_expression(bad, "buy")
+
+    # Valid ticker symbols pass; traversal and injection payloads fail
+    assert validate_ticker_symbol("tcs") == "TCS"
+    assert validate_ticker_symbol("M&M") == "M&M"
+    assert validate_ticker_symbol("bajaj-auto") == "BAJAJ-AUTO"
+    assert validate_ticker_scope("tcs, reliance") == "TCS,RELIANCE"
+    assert validate_ticker_scope("") == "PORTFOLIO"
+
+    for bad_ticker in ("../../.env", "TCS;rm", "$(whoami)", "TCS/INFY", ""):
+        with pytest.raises(ValueError):
+            validate_ticker_symbol(bad_ticker)
+
+
+def test_complex_multi_branch_parentheses_and_flexible_keywords():
+    from services.engine_service.custom_strategy import (
+        prepare_custom_features,
+        run_custom_strategy_backtest,
+        validate_custom_rules,
+    )
+
+    buy_rule = (
+        "(Close Is Greater Than (>) SMA(9) OR Close Is Greater Than (>) EMA(9)) "
+        "AND Volume Is Greater Than (>) Volume SMA(5) AND Close Not Equals (!=) Prev Close"
+    )
+    sell_rule = (
+        "Close Is Less Than (<) Listing Month High "
+        "OR Lock Ticker on 50% Profit AND Days in Trade Is Less Than (<) 16 "
+        "OR Days in Trade Is Greater Than (>) 15 AND SMA(9) Crosses Below SMA(50) "
+        "AND Close Is Less Than (<) SMA(9) AND Lock Ticker on 50% Profit"
+    )
+
+    buy_b, sell_b = validate_custom_rules(buy_rule, sell_rule)
+    assert len(buy_b) == 2  # (A OR B) AND C AND D distributes into 2 branches
+    assert len(sell_b) == 3
+
+    dates = [datetime.date(2025, 1, 1) + datetime.timedelta(days=i) for i in range(60)]
+    closes = [100.0 + (i * 0.5) for i in range(55)] + [140.0, 145.0, 150.0, 90.0, 88.0]
+    df = pd.DataFrame(
+        {
+            "Open": closes,
+            "High": [c * 1.02 for c in closes],
+            "Low": [c * 0.98 for c in closes],
+            "Close": closes,
+            "Volume": [1000 + i * 50 for i in range(60)],
+        },
+        index=dates,
+    )
+
+    df_feat = prepare_custom_features(df, buy_rule, sell_rule)
+    assert "VOLUME_SMA_5" in df_feat.columns
+    assert "Prev_Close" in df_feat.columns
+    assert "Listing_Month_High" in df_feat.columns
+
+    res = run_custom_strategy_backtest(df_feat, ticker="COMPLEX", buy_rule=buy_rule, sell_rule=sell_rule)
+    assert res["total_trades"] >= 1
