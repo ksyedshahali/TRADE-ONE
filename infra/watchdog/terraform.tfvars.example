@@ -1,0 +1,22 @@
+# Copy to terraform.tfvars (never commit real secrets or terraform.tfvars to Git).
+
+aws_region              = "us-east-2"
+log_retention_days      = 7
+domain_name             = "3-137-63-199.sslip.io"
+health_check_path       = "/api/health/deep"
+lightsail_instance_name = "Ubuntu-1"
+
+# Must match HEALTH_CHECK_TOKEN in /opt/tradeone/.env on Lightsail
+health_check_token = "replace-with-health-check-token"
+
+# Optional Discord webhook and/or email notifications + $5/mo AWS cost budget
+discord_webhook_url = "https://discord.com/api/webhooks/replace/with-webhook"
+alert_email         = "ops@example.com"
+
+# Optional remote Prometheus URL (leave empty when Prometheus is local-only on 127.0.0.1:9090)
+prometheus_url         = ""
+prometheus_auth_header = ""
+
+# Primary AI triage via Bedrock Converse API
+bedrock_model_id     = "qwen.qwen3-32b-v1:0"
+enable_bedrock_agent = false

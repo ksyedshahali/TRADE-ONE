@@ -30,6 +30,7 @@ __pycache__/
 
 # Terraform
 **/.terraform/*
+infra/watchdog/.build/
 *.tfstate
 *.tfstate.*
 *.tfvars
