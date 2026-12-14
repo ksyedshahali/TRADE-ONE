@@ -221,17 +221,38 @@ upsert_env_kv "AWS_ACCESS_KEY_ID" "${AWS_ACCESS_KEY_ID_CUR}"
 upsert_env_kv "AWS_SECRET_ACCESS_KEY" "${AWS_SECRET_ACCESS_KEY_CUR}"
 upsert_env_kv "ENABLE_AUTO_TRADE_SCHEDULER" "true"
 
+AWS_LOGS_ACCESS_KEY_ID_CUR="${AWS_LOGS_ACCESS_KEY_ID:-$(get_env_val AWS_LOGS_ACCESS_KEY_ID)}"
+AWS_LOGS_SECRET_ACCESS_KEY_CUR="${AWS_LOGS_SECRET_ACCESS_KEY:-$(get_env_val AWS_LOGS_SECRET_ACCESS_KEY)}"
+AWSLOGS_CONF="/etc/systemd/system/docker.service.d/awslogs.conf"
+
 log "5/7 Configuring dockerd systemd awslogs credentials (chmod 600)..."
 mkdir -p /etc/systemd/system/docker.service.d
-cat > /etc/systemd/system/docker.service.d/awslogs.conf <<EOF
+if [[ -n "${AWS_LOGS_ACCESS_KEY_ID_CUR}" && -n "${AWS_LOGS_SECRET_ACCESS_KEY_CUR}" ]]; then
+  upsert_env_kv "AWS_LOGS_ACCESS_KEY_ID" "${AWS_LOGS_ACCESS_KEY_ID_CUR}"
+  upsert_env_kv "AWS_LOGS_SECRET_ACCESS_KEY" "${AWS_LOGS_SECRET_ACCESS_KEY_CUR}"
+  cat > "${AWSLOGS_CONF}" <<EOF
+[Service]
+Environment="AWS_ACCESS_KEY_ID=${AWS_LOGS_ACCESS_KEY_ID_CUR}"
+Environment="AWS_SECRET_ACCESS_KEY=${AWS_LOGS_SECRET_ACCESS_KEY_CUR}"
+Environment="AWS_DEFAULT_REGION=${AWS_REGION}"
+EOF
+  chmod 600 "${AWSLOGS_CONF}"
+  systemctl daemon-reload
+  systemctl restart docker
+elif [[ -f "${AWSLOGS_CONF}" ]]; then
+  log "Preserving existing ${AWSLOGS_CONF} (skipping overwrite)."
+  chmod 600 "${AWSLOGS_CONF}"
+else
+  cat > "${AWSLOGS_CONF}" <<EOF
 [Service]
 Environment="AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID_CUR}"
 Environment="AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY_CUR}"
 Environment="AWS_DEFAULT_REGION=${AWS_REGION}"
 EOF
-chmod 600 /etc/systemd/system/docker.service.d/awslogs.conf
-systemctl daemon-reload
-systemctl restart docker
+  chmod 600 "${AWSLOGS_CONF}"
+  systemctl daemon-reload
+  systemctl restart docker
+fi
 
 log "6/7 Authenticating to ECR (${AWS_REGION}), pulling images, and running Alembic migrations..."
 export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID_CUR}"

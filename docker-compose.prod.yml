@@ -1,9 +1,15 @@
-x-awslogs: &awslogs
-  driver: awslogs
+x-awslogs-options: &awslogs-options
+  awslogs-region: ${AWS_REGION:-us-east-2}
+  tag: "prod-{{.Name}}-{{.ID}}"
+  awslogs-create-group: "false"
+  mode: non-blocking
+  max-buffer-size: 4m
+
+x-local-json-logs: &local-json-logs
+  driver: json-file
   options:
-    awslogs-region: us-east-2
-    awslogs-group: /tradeone/prod
-    tag: "{{.Name}}/{{.ID}}"
+    max-size: "10m"
+    max-file: "3"
 
 services:
   postgres:
@@ -11,6 +17,7 @@ services:
     container_name: tradeone-postgres
     restart: unless-stopped
     mem_limit: 512m
+    logging: *local-json-logs
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-tradeone}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in /opt/tradeone/.env}
@@ -30,6 +37,7 @@ services:
     container_name: tradeone-redis
     restart: unless-stopped
     mem_limit: 256m
+    logging: *local-json-logs
     command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
     volumes:
       - redis_data:/data
@@ -46,7 +54,11 @@ services:
     container_name: tradeone-auth
     restart: unless-stopped
     mem_limit: 256m
-    logging: *awslogs
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        awslogs-group: /tradeone/v5/auth
     env_file:
       - .env
     environment:
@@ -65,7 +77,11 @@ services:
     container_name: tradeone-broker
     restart: unless-stopped
     mem_limit: 256m
-    logging: *awslogs
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        awslogs-group: /tradeone/v5/broker
     env_file:
       - .env
     environment:
@@ -87,7 +103,11 @@ services:
     container_name: tradeone-ledger
     restart: unless-stopped
     mem_limit: 256m
-    logging: *awslogs
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        awslogs-group: /tradeone/v5/ledger
     env_file:
       - .env
     environment:
@@ -105,7 +125,11 @@ services:
     container_name: tradeone-market-data
     restart: unless-stopped
     mem_limit: 256m
-    logging: *awslogs
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        awslogs-group: /tradeone/v5/market-data
     env_file:
       - .env
     environment:
@@ -124,7 +148,11 @@ services:
     container_name: tradeone-engine
     restart: unless-stopped
     mem_limit: 512m
-    logging: *awslogs
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        awslogs-group: /tradeone/v5/engine
     env_file:
       - .env
     environment:
@@ -140,7 +168,11 @@ services:
     container_name: tradeone-ai-assistant
     restart: unless-stopped
     mem_limit: 256m
-    logging: *awslogs
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        awslogs-group: /tradeone/v5/ai-assistant
     env_file:
       - .env
     environment:
@@ -168,7 +200,11 @@ services:
     container_name: tradeone-gateway
     restart: unless-stopped
     mem_limit: 256m
-    logging: *awslogs
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        awslogs-group: /tradeone/v5/gateway
     env_file:
       - .env
     environment:
@@ -199,7 +235,7 @@ services:
     container_name: tradeone-frontend
     restart: unless-stopped
     mem_limit: 256m
-    logging: *awslogs
+    logging: *local-json-logs
     env_file:
       - .env
     environment:
@@ -221,6 +257,7 @@ services:
     profiles: ["observability"]
     restart: unless-stopped
     mem_limit: 256m
+    logging: *local-json-logs
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus_data:/prometheus
@@ -237,6 +274,7 @@ services:
     profiles: ["observability"]
     restart: unless-stopped
     mem_limit: 256m
+    logging: *local-json-logs
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in /opt/tradeone/.env}
