@@ -9,18 +9,18 @@ resources:
 
 images:
   - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/frontend
-    newTag: dd6a9df5d908c26d4a0fb36a2a1ccee80c4ed3db
+    newTag: 4e3095b9909e032728fcf264b09c88dad058b2f3
   - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/gateway
-    newTag: dd6a9df5d908c26d4a0fb36a2a1ccee80c4ed3db
+    newTag: 4e3095b9909e032728fcf264b09c88dad058b2f3
   - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/auth
-    newTag: dd6a9df5d908c26d4a0fb36a2a1ccee80c4ed3db
+    newTag: 4e3095b9909e032728fcf264b09c88dad058b2f3
   - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/market-data
-    newTag: dd6a9df5d908c26d4a0fb36a2a1ccee80c4ed3db
+    newTag: 4e3095b9909e032728fcf264b09c88dad058b2f3
   - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/engine
-    newTag: dd6a9df5d908c26d4a0fb36a2a1ccee80c4ed3db
+    newTag: 4e3095b9909e032728fcf264b09c88dad058b2f3
   - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/broker
-    newTag: dd6a9df5d908c26d4a0fb36a2a1ccee80c4ed3db
+    newTag: 4e3095b9909e032728fcf264b09c88dad058b2f3
   - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/ledger
-    newTag: dd6a9df5d908c26d4a0fb36a2a1ccee80c4ed3db
+    newTag: 4e3095b9909e032728fcf264b09c88dad058b2f3
   - name: 338115406494.dkr.ecr.us-east-2.amazonaws.com/tradeone/ai-assistant
-    newTag: dd6a9df5d908c26d4a0fb36a2a1ccee80c4ed3db
+    newTag: 4e3095b9909e032728fcf264b09c88dad058b2f3
