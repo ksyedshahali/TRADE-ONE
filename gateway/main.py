@@ -474,14 +474,7 @@ async def proxy_trades_root(request: Request, current_user: TokenUser = Depends(
     return await _proxy(request, settings.LEDGER_SERVICE_URL, "/trades")
 
 
-@app.post("/api/ai/aiops/diagnose")
-async def proxy_aiops_diagnose(request: Request, admin_user: TokenUser = Depends(require_admin)):
-    return await _proxy(request, settings.AI_ASSISTANT_URL, "/aiops/diagnose")
-
-
 @app.api_route("/api/ai/{path:path}", methods=["GET", "POST"])
 async def proxy_ai_assistant(path: str, request: Request, current_user: TokenUser = Depends(get_current_user)):
-    if path.strip("/").startswith("aiops"):
-        require_admin(current_user)
     return await _proxy(request, settings.AI_ASSISTANT_URL, f"/{path}")
 

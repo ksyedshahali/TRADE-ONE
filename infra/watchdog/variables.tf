@@ -38,7 +38,7 @@ variable "lightsail_instance_name" {
 variable "bedrock_model_id" {
   description = "Primary Bedrock Converse model ID for watchdog incident triage"
   type        = string
-  default     = "qwen.qwen3-32b-v1:0"
+  default     = "us.amazon.nova-lite-v1:0"
 }
 
 variable "enable_bedrock_agent" {

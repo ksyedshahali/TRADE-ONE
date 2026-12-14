@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import httpx
 import pandas as pd
-from botocore.exceptions import NoCredentialsError
 from fastapi.responses import Response
 from fastapi.testclient import TestClient
 
@@ -104,110 +103,18 @@ def test_grafana_dashboard_has_stage2_panels():
     assert "Market Cache Hit Ratio (%)" in raw
 
 
-def test_aiops_tools_and_gemini_tool_calling_diagnose(monkeypatch):
-    import services.ai_assistant.main as ai_main
-
-    # 1. Graceful CloudWatch fallback when credentials are missing
-    def fake_boto_client(*args, **kwargs):
-        class BrokenLogs:
-            def filter_log_events(self, **kw):
-                raise NoCredentialsError()
-
-        return BrokenLogs()
-
-    monkeypatch.setattr(ai_main.boto3, "client", fake_boto_client)
-    cw_fallback = ai_main.fetch_cloudwatch_logs("ERROR", 15)
-    assert cw_fallback["available"] is False
-    assert cw_fallback["events"] == []
-    assert "unavailable" in cw_fallback["note"].lower()
-
-    # 2. Mock httpx.Client for check_services_health and query_prometheus_metrics
-    class FakeHttpResponse:
-        def __init__(self, status_code, payload):
-            self.status_code = status_code
-            self._payload = payload
-
-        def raise_for_status(self):
-            if self.status_code >= 400:
-                raise httpx.HTTPStatusError("err", request=None, response=None)
-
-        def json(self):
-            return self._payload
-
-    class FakeHttpClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def get(self, url, params=None):
-            if "/api/v1/query" in url:
-                return FakeHttpResponse(200, {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {"job": "engine"}, "value": [1, "0"]}]}})
-            if "8003/health" in url:
-                raise httpx.ConnectError("connection refused")
-            return FakeHttpResponse(200, {"status": "ok"})
-
-    monkeypatch.setattr(ai_main.httpx, "Client", FakeHttpClient)
-
-    # 3. Mock Gemini client performing function calls on turn 1 and structured JSON on turn 2
-    class FakeModels:
-        def __init__(self):
-            self.calls = 0
-
-        def generate_content(self, **kwargs):
-            self.calls += 1
-            if self.calls == 1:
-                return SimpleNamespace(
-                    function_calls=[
-                        SimpleNamespace(name="check_services_health", args={}),
-                        SimpleNamespace(name="query_prometheus_metrics", args={"promql": "up"}),
-                        SimpleNamespace(name="fetch_cloudwatch_logs", args={"filter_pattern": "ERROR", "minutes": 15}),
-                    ],
-                    candidates=[SimpleNamespace(content=ai_main.types.Content(role="model", parts=[]))],
-                    text="",
-                )
-            return SimpleNamespace(
-                function_calls=[],
-                candidates=[],
-                text=json.dumps(
-                    {
-                        "summary": "engine-service is unreachable on port 8003.",
-                        "root_cause": "engine-service process down or stopped.",
-                        "evidence": ["check_services_health reported engine unhealthy"],
-                        "recommended_fix": "Restart engine-service container and inspect logs.",
-                    }
-                ),
-            )
-
-    monkeypatch.setattr(ai_main, "_get_gemini_client", lambda: SimpleNamespace(models=FakeModels()))
-
-    client = TestClient(ai_main.app)
-    resp = client.post("/aiops/diagnose", json={"question": "Why are backtests failing?"})
-    assert resp.status_code == 200
-    body = resp.json()
-    assert "engine-service" in body["summary"]
-    assert body["root_cause"]
-    assert len(body["evidence"]) == 1
-    assert body["recommended_fix"]
-    assert body["tools_called"] == [
-        "check_services_health",
-        "query_prometheus_metrics",
-        "fetch_cloudwatch_logs",
-    ]
-
-
-def test_gateway_aiops_rbac_cors_and_rate_limiting(monkeypatch):
+def test_aiops_removed_stock_analyst_cors_and_rate_limiting(monkeypatch):
     import gateway.main as gateway_main
     import services.ai_assistant.main as ai_main
     from shared.security import create_access_token
 
     gateway_main._rate_buckets.clear()
     user_jwt = create_access_token(10, "trader", "user")
-    admin_jwt = create_access_token(1, "admin", "admin")
+
+    # 1. Removed in-app AIOps tool functions no longer exist on ai_assistant
+    assert not hasattr(ai_main, "check_services_health")
+    assert not hasattr(ai_main, "query_prometheus_metrics")
+    assert not hasattr(ai_main, "fetch_cloudwatch_logs")
 
     orig_proxy = gateway_main._proxy
 
@@ -217,27 +124,17 @@ def test_gateway_aiops_rbac_cors_and_rate_limiting(monkeypatch):
             body = await request.body()
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ai_main.app), base_url=target_base_url) as c:
                 r = await c.request(method=request.method, url=target_path, headers=hdrs, content=body)
-            return Response(content=r.content, status_code=r.status_code)
+            return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
         return Response(content=b'{"ok":true}', status_code=200, media_type="application/json")
 
     monkeypatch.setattr(gateway_main, "_proxy", inproc_proxy)
+    monkeypatch.setattr(ai_main, "_web_search", lambda queries, max_results=3: [])
     monkeypatch.setattr(
         ai_main,
         "_get_gemini_client",
         lambda: SimpleNamespace(
             models=SimpleNamespace(
-                generate_content=lambda **kw: SimpleNamespace(
-                    function_calls=[],
-                    candidates=[],
-                    text=json.dumps(
-                        {
-                            "summary": "All services healthy",
-                            "root_cause": "None",
-                            "evidence": ["all /health 200"],
-                            "recommended_fix": "No action needed",
-                        }
-                    ),
-                )
+                generate_content=lambda **kw: SimpleNamespace(text="TCS shows strong operating margins.")
             )
         ),
     )
@@ -246,26 +143,28 @@ def test_gateway_aiops_rbac_cors_and_rate_limiting(monkeypatch):
         gw_client = TestClient(gateway_main.app)
         ai_client = TestClient(ai_main.app)
 
-        # 1. RBAC: non-admin gets 403 on /api/ai/aiops/diagnose; admin gets 200
-        unauth = gw_client.post("/api/ai/aiops/diagnose", json={"question": "status?"})
-        assert unauth.status_code == 401
-
-        non_admin = gw_client.post(
+        # 2. Deprecated AIOps endpoint returns 404 directly and via gateway
+        assert ai_client.post("/aiops/diagnose", json={"question": "status?"}).status_code == 404
+        gw_aiops = gw_client.post(
             "/api/ai/aiops/diagnose",
             headers={"Authorization": f"Bearer {user_jwt}"},
             json={"question": "status?"},
         )
-        assert non_admin.status_code == 403
+        assert gw_aiops.status_code == 404
 
-        admin_ok = gw_client.post(
-            "/api/ai/aiops/diagnose",
-            headers={"Authorization": f"Bearer {admin_jwt}"},
-            json={"question": "status?"},
+        # 3. User-facing AI Stock Analyst remains intact via /health and /api/ai/chat
+        assert ai_client.get("/health").status_code == 200
+        chat_unauth = gw_client.post("/api/ai/chat", json={"ticker": "TCS", "question": "Margins?"})
+        assert chat_unauth.status_code == 401
+        chat_ok = gw_client.post(
+            "/api/ai/chat",
+            headers={"Authorization": f"Bearer {user_jwt}"},
+            json={"ticker": "TCS", "question": "Margins?"},
         )
-        assert admin_ok.status_code == 200
-        assert admin_ok.json()["summary"] == "All services healthy"
+        assert chat_ok.status_code == 200
+        assert "TCS" in chat_ok.json()["answer"]
 
-        # 2. CORS lock: allowed origin gets echoed, disallowed origin does NOT get wildcard or echoed origin
+        # 4. CORS lock: allowed origin gets echoed, disallowed origin does NOT get wildcard or echoed origin
         for cli in (gw_client, ai_client):
             ok_cors = cli.options(
                 "/health",
@@ -279,7 +178,7 @@ def test_gateway_aiops_rbac_cors_and_rate_limiting(monkeypatch):
             )
             assert bad_cors.headers.get("access-control-allow-origin") is None
 
-        # 3. Rate limits: /api/engine/backtest (10/min) and /api/ai/* (10/min) -> 429 on 11th request
+        # 5. Rate limits: /api/engine/backtest (10/min) and /api/ai/* (10/min) -> 429 on 11th request
         gateway_main._rate_buckets.clear()
         for _ in range(10):
             r = gw_client.post(
@@ -299,15 +198,15 @@ def test_gateway_aiops_rbac_cors_and_rate_limiting(monkeypatch):
         gateway_main._rate_buckets.clear()
         for _ in range(10):
             r = gw_client.post(
-                "/api/ai/aiops/diagnose",
-                headers={"Authorization": f"Bearer {admin_jwt}"},
-                json={"question": "status?"},
+                "/api/ai/chat",
+                headers={"Authorization": f"Bearer {user_jwt}"},
+                json={"ticker": "TCS", "question": "Margins?"},
             )
             assert r.status_code == 200
         r_429_ai = gw_client.post(
-            "/api/ai/aiops/diagnose",
-            headers={"Authorization": f"Bearer {admin_jwt}"},
-            json={"question": "status?"},
+            "/api/ai/chat",
+            headers={"Authorization": f"Bearer {user_jwt}"},
+            json={"ticker": "TCS", "question": "Margins?"},
         )
         assert r_429_ai.status_code == 429
     finally:

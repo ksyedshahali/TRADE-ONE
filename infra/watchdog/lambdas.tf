@@ -102,7 +102,7 @@ resource "aws_lambda_function" "fetch_logs" {
     variables = {
       LOG_GROUPS             = join(",", values(aws_cloudwatch_log_group.app_services)[*].name)
       LOG_LOOKBACK_MINUTES   = "15"
-      LOG_MAX_LINES          = "45"
+      LOG_MAX_LINES          = "20"
       LOG_FILTER_PATTERN     = "?ERROR ?Exception ?Traceback ?CRITICAL"
       HEALTH_CHECK_TOKEN     = var.health_check_token
       PROMETHEUS_AUTH_HEADER = var.prometheus_auth_header

@@ -93,14 +93,6 @@ export interface UserProfile {
   KiteConnected: boolean;
 }
 
-export interface AdminUserRow {
-  UserID: number;
-  Username: string;
-  Email: string;
-  Role: string;
-  KiteConnected: boolean;
-}
-
 export interface BacktestOhlcvPoint {
   Date: string;
   Open: number;
@@ -306,14 +298,6 @@ export interface AiAnalyzeResponse {
   cache_age_hours?: number;
 }
 
-export interface AiOpsDiagnosis {
-  summary: string;
-  root_cause: string;
-  evidence: string[];
-  recommended_fix: string;
-  tools_called: string[];
-}
-
 export const api = {
   async login(
     username: string,
@@ -510,20 +494,5 @@ export const api = {
         body: JSON.stringify({ ticker, question, history }),
       }
     );
-  },
-
-  getUsers() {
-    return request<AdminUserRow[]>("/api/users");
-  },
-
-  deleteUser(userId: number) {
-    return request<{ message: string }>(`/api/users/${userId}`, { method: "DELETE" });
-  },
-
-  diagnoseAiOps(question: string) {
-    return request<AiOpsDiagnosis>("/api/ai/aiops/diagnose", {
-      method: "POST",
-      body: JSON.stringify({ question }),
-    });
   },
 };

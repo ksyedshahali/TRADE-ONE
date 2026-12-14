@@ -178,18 +178,6 @@ services:
     environment:
       APP_ENV: production
       AI_CACHE_DB: /app/data/ai_cache.db
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
-      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-2}
-      AWS_REGION: ${AWS_DEFAULT_REGION:-us-east-2}
-      PROMETHEUS_URL: http://prometheus:9090
-      CLOUDWATCH_LOG_GROUP: /tradeone/prod
-      GATEWAY_URL: http://gateway:8000
-      AUTH_SERVICE_URL: http://auth-service:8001
-      MARKET_DATA_SERVICE_URL: http://market-data-service:8002
-      ENGINE_SERVICE_URL: http://engine-service:8003
-      BROKER_SERVICE_URL: http://broker-service:8004
-      LEDGER_SERVICE_URL: http://ledger-service:8005
     volumes:
       - ai_cache_data:/app/data
     networks:

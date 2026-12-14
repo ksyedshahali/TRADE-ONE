@@ -163,8 +163,8 @@ resource "aws_iam_role_policy" "lambda_orchestrator" {
             "bedrock:InvokeModelWithResponseStream",
           ]
           Resource = [
-            "arn:aws:bedrock:${var.aws_region}::foundation-model/${var.bedrock_model_id}",
-            "arn:aws:bedrock:*::foundation-model/${var.bedrock_model_id}",
+            "arn:aws:bedrock:${var.aws_region}::foundation-model/${trimprefix(var.bedrock_model_id, "us.")}",
+            "arn:aws:bedrock:*::foundation-model/${trimprefix(var.bedrock_model_id, "us.")}",
             "arn:aws:bedrock:${var.aws_region}:${local.watchdog_account_id}:inference-profile/*",
           ]
         },
