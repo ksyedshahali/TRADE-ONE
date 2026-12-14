@@ -16,6 +16,8 @@ if db_url.startswith("sqlite"):
 else:
     engine_kwargs["pool_size"] = 10
     engine_kwargs["max_overflow"] = 20
+    if db_url.startswith("postgresql"):
+        engine_kwargs["connect_args"] = {"connect_timeout": 2}
 
 engine = create_engine(db_url, **engine_kwargs)
 

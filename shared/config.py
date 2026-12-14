@@ -54,6 +54,7 @@ class Settings:
     # AIOps / Observability
     PROMETHEUS_URL: str = os.getenv("PROMETHEUS_URL", "http://127.0.0.1:9090").rstrip("/")
     CLOUDWATCH_LOG_GROUP: str = os.getenv("CLOUDWATCH_LOG_GROUP", "/tradeone/prod")
+    HEALTH_CHECK_TOKEN: str = os.getenv("HEALTH_CHECK_TOKEN", "")
 
     # Zerodha Kite & Auto-Trader Scheduler
     KITE_API_KEY: str = os.getenv("KITE_API_KEY", "")

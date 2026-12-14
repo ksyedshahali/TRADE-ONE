@@ -1,14 +1,17 @@
+import asyncio
 import datetime
+import hmac
 import os
 import time
 from collections import defaultdict, deque
 from typing import Optional
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 
 from shared.config import get_settings
 from shared.observability import attach_observability, setup_logging
@@ -68,8 +71,134 @@ app.add_middleware(
     allow_origins=_parse_allowed_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Seed-Secret", "Accept"],
+    allow_headers=["Authorization", "Content-Type", "X-Seed-Secret", "X-Health-Token", "Accept"],
 )
+
+
+DEEP_HEALTH_TIMEOUT_SECONDS = 2.0
+
+
+def _ping_postgres_sync() -> None:
+    from shared.database import engine
+
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+
+
+def _ping_redis_sync(redis_url: str) -> None:
+    import redis
+
+    client = redis.from_url(
+        redis_url,
+        decode_responses=True,
+        socket_connect_timeout=DEEP_HEALTH_TIMEOUT_SECONDS,
+        socket_timeout=DEEP_HEALTH_TIMEOUT_SECONDS,
+    )
+    try:
+        if not client.ping():
+            raise RuntimeError("Redis PING returned falsy")
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+async def _check_http_health(client: httpx.AsyncClient, url: str) -> dict:
+    started = time.perf_counter()
+    try:
+        resp = await asyncio.wait_for(client.get(url), timeout=DEEP_HEALTH_TIMEOUT_SECONDS)
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        if resp.status_code == 200:
+            return {"ok": True, "latency_ms": latency_ms, "error": None}
+        return {"ok": False, "latency_ms": latency_ms, "error": f"HTTP {resp.status_code}"}
+    except asyncio.TimeoutError:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return {"ok": False, "latency_ms": latency_ms, "error": f"Timeout after {DEEP_HEALTH_TIMEOUT_SECONDS}s"}
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return {"ok": False, "latency_ms": latency_ms, "error": str(exc) or type(exc).__name__}
+
+
+async def _check_postgres_health() -> dict:
+    started = time.perf_counter()
+    try:
+        await asyncio.wait_for(asyncio.to_thread(_ping_postgres_sync), timeout=DEEP_HEALTH_TIMEOUT_SECONDS)
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return {"ok": True, "latency_ms": latency_ms, "error": None}
+    except asyncio.TimeoutError:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return {"ok": False, "latency_ms": latency_ms, "error": f"Timeout after {DEEP_HEALTH_TIMEOUT_SECONDS}s"}
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return {"ok": False, "latency_ms": latency_ms, "error": str(exc) or type(exc).__name__}
+
+
+async def _check_redis_health() -> dict:
+    started = time.perf_counter()
+    redis_url = (os.getenv("REDIS_URL") or settings.REDIS_URL or "").strip()
+    if not redis_url:
+        return {"ok": False, "latency_ms": 0.0, "error": "REDIS_URL is not configured"}
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(_ping_redis_sync, redis_url),
+            timeout=DEEP_HEALTH_TIMEOUT_SECONDS,
+        )
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return {"ok": True, "latency_ms": latency_ms, "error": None}
+    except asyncio.TimeoutError:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return {"ok": False, "latency_ms": latency_ms, "error": f"Timeout after {DEEP_HEALTH_TIMEOUT_SECONDS}s"}
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return {"ok": False, "latency_ms": latency_ms, "error": str(exc) or type(exc).__name__}
+
+
+@app.get("/health/deep")
+@app.get("/api/health/deep", include_in_schema=False)
+async def deep_health(x_health_token: Optional[str] = Header(default=None, alias="X-Health-Token")):
+    expected_token = (os.getenv("HEALTH_CHECK_TOKEN") or "").strip()
+    if not expected_token:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="HEALTH_CHECK_TOKEN is not configured",
+        )
+    if not x_health_token or not hmac.compare_digest(
+        x_health_token.encode("utf-8"),
+        expected_token.encode("utf-8"),
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing X-Health-Token",
+        )
+
+    service_targets = [
+        ("auth", f"{settings.AUTH_SERVICE_URL}/health"),
+        ("market-data", f"{settings.MARKET_DATA_SERVICE_URL}/health"),
+        ("engine", f"{settings.ENGINE_SERVICE_URL}/health"),
+        ("broker", f"{settings.BROKER_SERVICE_URL}/health"),
+        ("ledger", f"{settings.LEDGER_SERVICE_URL}/health"),
+        ("ai-assistant", f"{settings.AI_ASSISTANT_URL}/health"),
+    ]
+
+    async with httpx.AsyncClient(timeout=DEEP_HEALTH_TIMEOUT_SECONDS) as client:
+        results = await asyncio.gather(
+            *[_check_http_health(client, url) for _, url in service_targets],
+            _check_postgres_health(),
+            _check_redis_health(),
+        )
+
+    component_names = [name for name, _ in service_targets] + ["postgres", "redis"]
+    components = dict(zip(component_names, results))
+    all_ok = all(bool(entry.get("ok")) for entry in components.values())
+    payload = {
+        "status": "healthy" if all_ok else "degraded",
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "components": components,
+    }
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if all_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content=payload,
+    )
 
 
 async def _proxy(request: Request, target_base_url: str, target_path: str) -> Response:

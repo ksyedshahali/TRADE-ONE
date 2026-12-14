@@ -173,6 +173,10 @@ services:
       - .env
     environment:
       APP_ENV: production
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-tradeone}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tradeone_db}
+      SQLSERVER_ODBC_STR: ""
+      REDIS_URL: redis://redis:6379/0
+      HEALTH_CHECK_TOKEN: ${HEALTH_CHECK_TOKEN:-}
       AUTH_SERVICE_URL: http://auth-service:8001
       MARKET_DATA_SERVICE_URL: http://market-data-service:8002
       ENGINE_SERVICE_URL: http://engine-service:8003
