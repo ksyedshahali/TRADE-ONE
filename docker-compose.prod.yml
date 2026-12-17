@@ -227,10 +227,7 @@ services:
     env_file:
       - .env
     environment:
-      TRADEONE_DOMAIN: ${TRADEONE_DOMAIN:-:80}
-    ports:
-      - "80:80"
-      - "443:443"
+      TRADEONE_DOMAIN: ":80"
     volumes:
       - caddy_data:/data
       - caddy_config:/config
