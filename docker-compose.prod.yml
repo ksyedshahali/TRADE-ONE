@@ -239,6 +239,20 @@ services:
     networks:
       - tradeone-net
 
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: tradeone-cloudflared
+    restart: unless-stopped
+    mem_limit: 128m
+    logging: *local-json-logs
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - frontend
+    networks:
+      - tradeone-net
+
   prometheus:
     image: prom/prometheus:latest
     container_name: tradeone-prometheus
