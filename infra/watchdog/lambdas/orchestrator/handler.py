@@ -13,6 +13,24 @@ from typing import Any
 import boto3
 from botocore.exceptions import ClientError
 
+_CACHED_HEALTH_TOKEN: str | None = None
+
+
+def _get_health_check_token() -> str:
+    global _CACHED_HEALTH_TOKEN
+    if _CACHED_HEALTH_TOKEN is not None:
+        return _CACHED_HEALTH_TOKEN
+    param_name = os.getenv("HEALTH_CHECK_TOKEN_PARAM", "").strip()
+    if param_name:
+        ssm = boto3.client("ssm", region_name=os.getenv("AWS_REGION", "us-east-2"))
+        resp = ssm.get_parameter(Name=param_name, WithDecryption=True)
+        val = str((resp.get("Parameter") or {}).get("Value") or "")
+        if val:
+            _CACHED_HEALTH_TOKEN = val
+        return val
+    _CACHED_HEALTH_TOKEN = os.getenv("HEALTH_CHECK_TOKEN", "")
+    return _CACHED_HEALTH_TOKEN
+
 
 MAX_TOOL_TURNS = 5
 DEFAULT_REMINDER_HOURS = 4.0
@@ -468,7 +486,7 @@ def lambda_handler(
     region = os.getenv("AWS_REGION", "us-east-2")
     domain_name = os.getenv("DOMAIN_NAME", "3-137-63-199.sslip.io")
     health_path = os.getenv("HEALTH_CHECK_PATH", "/api/health/deep")
-    health_token = os.getenv("HEALTH_CHECK_TOKEN", "")
+    health_token = _get_health_check_token()
     instance_name = os.getenv("LIGHTSAIL_INSTANCE_NAME", "Ubuntu-1")
     ssm_param = os.getenv("SSM_STATE_PARAM", "/tradeone/v5/watchdog/state")
     discord_url = os.getenv("DISCORD_WEBHOOK_URL", "").strip()

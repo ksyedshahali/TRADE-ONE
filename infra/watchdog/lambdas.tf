@@ -55,11 +55,11 @@ resource "aws_lambda_function" "fetch_health" {
 
   environment {
     variables = {
-      DOMAIN_NAME             = var.domain_name
-      HEALTH_CHECK_PATH       = var.health_check_path
-      HEALTH_CHECK_TOKEN      = var.health_check_token
-      LIGHTSAIL_INSTANCE_NAME = var.lightsail_instance_name
-      LIGHTSAIL_REGION        = var.aws_region
+      DOMAIN_NAME              = var.domain_name
+      HEALTH_CHECK_PATH        = var.health_check_path
+      HEALTH_CHECK_TOKEN_PARAM = var.health_check_token_ssm_param
+      LIGHTSAIL_INSTANCE_NAME  = var.lightsail_instance_name
+      LIGHTSAIL_REGION         = var.aws_region
     }
   }
 
@@ -100,12 +100,12 @@ resource "aws_lambda_function" "fetch_logs" {
 
   environment {
     variables = {
-      LOG_GROUPS             = join(",", values(aws_cloudwatch_log_group.app_services)[*].name)
-      LOG_LOOKBACK_MINUTES   = "15"
-      LOG_MAX_LINES          = "20"
-      LOG_FILTER_PATTERN     = "?ERROR ?Exception ?Traceback ?CRITICAL"
-      HEALTH_CHECK_TOKEN     = var.health_check_token
-      PROMETHEUS_AUTH_HEADER = var.prometheus_auth_header
+      LOG_GROUPS               = join(",", values(aws_cloudwatch_log_group.app_services)[*].name)
+      LOG_LOOKBACK_MINUTES     = "15"
+      LOG_MAX_LINES            = "20"
+      LOG_FILTER_PATTERN       = "?ERROR ?Exception ?Traceback ?CRITICAL"
+      HEALTH_CHECK_TOKEN_PARAM = var.health_check_token_ssm_param
+      PROMETHEUS_AUTH_HEADER   = var.prometheus_auth_header
     }
   }
 
@@ -127,7 +127,7 @@ resource "aws_lambda_function" "orchestrator" {
     variables = {
       DOMAIN_NAME                 = var.domain_name
       HEALTH_CHECK_PATH           = var.health_check_path
-      HEALTH_CHECK_TOKEN          = var.health_check_token
+      HEALTH_CHECK_TOKEN_PARAM    = var.health_check_token_ssm_param
       LIGHTSAIL_INSTANCE_NAME     = var.lightsail_instance_name
       SSM_STATE_PARAM             = aws_ssm_parameter.watchdog_state.name
       BEDROCK_MODEL_ID            = var.bedrock_model_id

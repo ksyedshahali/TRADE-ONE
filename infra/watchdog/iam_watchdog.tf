@@ -45,6 +45,12 @@ resource "aws_iam_role_policy" "lambda_fetch_health" {
         ]
         Resource = "*"
       },
+      {
+        Sid      = "ReadHealthTokenSSM"
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter"]
+        Resource = "arn:aws:ssm:${var.aws_region}:${local.watchdog_account_id}:parameter/${trimprefix(var.health_check_token_ssm_param, "/")}"
+      },
     ]
   })
 }
@@ -103,6 +109,12 @@ resource "aws_iam_role_policy" "lambda_fetch_logs" {
         Action   = ["logs:FilterLogEvents"]
         Resource = concat(local.app_log_group_arns, local.app_log_stream_arns)
       },
+      {
+        Sid      = "ReadHealthTokenSSM"
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter"]
+        Resource = "arn:aws:ssm:${var.aws_region}:${local.watchdog_account_id}:parameter/${trimprefix(var.health_check_token_ssm_param, "/")}"
+      },
     ]
   })
 }
@@ -144,6 +156,12 @@ resource "aws_iam_role_policy" "lambda_orchestrator" {
             "ssm:PutParameter",
           ]
           Resource = aws_ssm_parameter.watchdog_state.arn
+        },
+        {
+          Sid      = "ReadHealthTokenSSM"
+          Effect   = "Allow"
+          Action   = ["ssm:GetParameter"]
+          Resource = "arn:aws:ssm:${var.aws_region}:${local.watchdog_account_id}:parameter/${trimprefix(var.health_check_token_ssm_param, "/")}"
         },
         {
           Sid    = "InvokeToolLambdas"

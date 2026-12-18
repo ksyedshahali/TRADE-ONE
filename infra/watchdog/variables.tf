@@ -29,6 +29,11 @@ variable "health_check_token" {
   sensitive   = true
 }
 
+variable "health_check_token_ssm_param" {
+  description = "SSM Parameter Store SecureString name holding HEALTH_CHECK_TOKEN"
+  type        = string
+  default     = "/tradeone/v5/watchdog/health-check-token"
+}
 variable "lightsail_instance_name" {
   description = "AWS Lightsail instance name hosting Trade One production containers"
   type        = string

@@ -10,6 +10,27 @@ from typing import Any
 
 import boto3
 
+_CACHED_HEALTH_TOKEN: str | None = None
+
+
+def _get_health_check_token() -> str:
+    global _CACHED_HEALTH_TOKEN
+    if _CACHED_HEALTH_TOKEN is not None:
+        return _CACHED_HEALTH_TOKEN
+    param_name = os.getenv("HEALTH_CHECK_TOKEN_PARAM", "").strip()
+    if param_name:
+        try:
+            ssm = boto3.client("ssm", region_name=os.getenv("AWS_REGION", "us-east-2"))
+            resp = ssm.get_parameter(Name=param_name, WithDecryption=True)
+            val = str((resp.get("Parameter") or {}).get("Value") or "")
+            if val:
+                _CACHED_HEALTH_TOKEN = val
+            return val
+        except Exception:
+            return ""
+    _CACHED_HEALTH_TOKEN = _get_health_check_token()
+    return _CACHED_HEALTH_TOKEN
+
 
 DEFAULT_LOG_GROUPS = [
     "/tradeone/v5/gateway",
@@ -194,7 +215,7 @@ def lambda_handler(event: dict[str, Any] | None, context: Any) -> dict[str, Any]
         or os.getenv("LOG_FILTER_PATTERN", "?ERROR ?Exception ?Traceback ?CRITICAL")
     )
 
-    extra_secrets = [s for s in [os.getenv("HEALTH_CHECK_TOKEN", ""), os.getenv("PROMETHEUS_AUTH_HEADER", "")] if s]
+    extra_secrets = [s for s in [_get_health_check_token(), os.getenv("PROMETHEUS_AUTH_HEADER", "")] if s]
     payload = fetch_recent_error_logs(
         log_groups=log_groups,
         lookback_minutes=lookback_minutes,
