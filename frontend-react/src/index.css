@@ -1025,6 +1025,80 @@ textarea {
   margin-bottom: 1.4rem;
 }
 
+/* ==================== Broker Quick-Start Step Guide ==================== */
+.quickstart-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 1rem;
+}
+
+.quickstart-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-xs);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.quickstart-step.is-active {
+  border-color: var(--accent-primary);
+  background: var(--accent-primary-soft);
+}
+
+.quickstart-step.is-done {
+  border-color: var(--ok-border);
+}
+
+.quickstart-step-num {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.74rem;
+  font-weight: 700;
+  background: var(--bg-surface-alt);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  margin-top: 1px;
+}
+
+.quickstart-step.is-active .quickstart-step-num {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: #fff;
+}
+
+.quickstart-step.is-done .quickstart-step-num {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--positive);
+}
+
+.quickstart-step-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.quickstart-step-desc {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+
 .st-panel {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
@@ -1679,5 +1753,9 @@ tbody tr:last-child td {
 
   .ai-dock-panel {
     width: 92vw !important;
+  }
+
+  .quickstart-steps {
+    grid-template-columns: 1fr;
   }
 }

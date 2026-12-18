@@ -7,6 +7,7 @@ import {
   SavedStrategy,
   TradeRow,
   UserProfile,
+  UserScanCandidate,
   UserScanExecution,
   UserScanResponse,
   api,
@@ -596,6 +597,10 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
           new Set((scanOutput?.evaluated || []).map((e) => normalizeDisplayTicker(e.ticker, activeMarket)))
         );
 
+  const step1Done = Boolean(selectedStrategy);
+  const step2Done = displayTickers.length > 0 || scannerStocks.length > 0;
+  const step3Done = Boolean(scanOutput);
+
   return (
     <div className="app-shell">
       <aside className={`app-sidebar ${sidebarCollapsed ? "collapsed" : ""}`}>
@@ -630,9 +635,10 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
           <span>Back to Dashboard</span>
         </button>
 
-        {/* --- MY SAVED STRATEGIES --- */}
+        {/* --- 1. MY SAVED STRATEGIES --- */}
         <div className="sidebar-section">
           <h2 className="sidebar-section-header">
+            <span className="sidebar-section-num">1</span>
             <BookOpenIcon size={14} />
             <span>My Saved Strategies</span>
           </h2>
@@ -697,9 +703,10 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
           )}
         </div>
 
-        {/* --- SCANNER & WATCHLIST --- */}
+        {/* --- 2. SCANNER & WATCHLIST --- */}
         <div className="sidebar-section">
           <h2 className="sidebar-section-header">
+            <span className="sidebar-section-num">2</span>
             <SearchIcon size={14} />
             <span>Scanner &amp; Watchlist</span>
           </h2>
@@ -755,7 +762,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
             <span>{scanning ? "Scanning..." : "Run Manual Scan"}</span>
           </button>
           <div className="st-caption" style={{ marginTop: 6, marginBottom: 0 }}>
-            Read-only rule preview available 24/7 — never places orders.
+            Read-only preview — never places orders.
           </div>
 
           {currentUser.Role.toLowerCase() === "admin" && (
@@ -772,9 +779,10 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
           )}
         </div>
 
-        {/* --- BROKER INTEGRATION --- */}
+        {/* --- 3. BROKER INTEGRATION --- */}
         <div className="sidebar-section">
           <h2 className="sidebar-section-header">
+            <span className="sidebar-section-num">3</span>
             <PlugIcon size={14} />
             <span>Broker Integration</span>
           </h2>
@@ -901,46 +909,76 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
               <span>Broker &amp; Auto-Trade</span>
             </h2>
             <p className="page-subtitle">
-              Run read-only manual scans anytime, preview entry/exit triggers, and configure optional scheduled PAPER or LIVE Limit AMO execution.
+              Scan your watchlist manually or schedule pre-market Limit AMO orders.
             </p>
           </div>
           <div className="row">
             <span className={`badge ${connected ? "badge-ok" : ""}`}>
-              Kite Session: {connected ? "Connected" : "Not Connected"}
-            </span>
-            <span
-              className={`badge ${
-                scheduleTier === "LIVE"
-                  ? "badge-ok"
-                  : scheduleTier === "PAPER"
-                  ? "badge-info"
-                  : ""
-              }`}
-            >
-              Scheduled Auto-Trade: {autoEnabled ? `ON (${autoMode})` : "OFF"}
+              Kite: {connected ? "Connected" : "Not Connected"}
             </span>
             <span className="badge">
-              Saved Watchlist: {savedWatchlist.length} stock(s)
+              Strategy: {selectedStrategy ? selectedStrategy.StrategyName : "SMA(9)"}
             </span>
-            {config && (
-              <span className="badge">
-                Keys: {config.key_configured ? "Personal" : config.using_global_fallback ? "Server" : "Unset"}
-              </span>
-            )}
           </div>
         </div>
 
-        {/* Calm, Neutral Status Bar */}
-        <div className="st-alert">
-          <InfoIcon className="st-alert-icon" />
-          <div className="st-alert-content">
-            <strong>Manual Scan:</strong> Available anytime (read-only preview) ·{" "}
-            <strong>Scheduled Auto-Trade:</strong>{" "}
-            {autoEnabled ? `ON (${autoMode})` : "OFF"}{" "}
-            <span className="muted">
-              (Scans 18:30 &amp; 08:15 IST · Limit AMO 08:40 AM IST · Strategy:{" "}
-              {selectedStrategy ? selectedStrategy.StrategyName : "SMA(9)"})
-            </span>
+        {/* 1-2-3 Quick-Start Guide */}
+        <div className="quickstart-steps" aria-label="Quick start steps">
+          <div className={`quickstart-step ${step1Done ? "is-done" : "is-active"}`}>
+            <span className="quickstart-step-num">1</span>
+            <div>
+              <div className="quickstart-step-title">
+                <span>Pick Strategy</span>
+                {step1Done && <CheckCircleIcon size={13} />}
+              </div>
+              <div className="quickstart-step-desc">
+                {selectedStrategy
+                  ? `Active: ${selectedStrategy.StrategyName}`
+                  : "Save a strategy in Backtester (or uses default SMA(9))."}
+              </div>
+            </div>
+          </div>
+
+          <div
+            className={`quickstart-step ${
+              step2Done ? "is-done" : step1Done ? "is-active" : ""
+            }`}
+          >
+            <span className="quickstart-step-num">2</span>
+            <div>
+              <div className="quickstart-step-title">
+                <span>Select Stocks</span>
+                {step2Done && <CheckCircleIcon size={13} />}
+              </div>
+              <div className="quickstart-step-desc">
+                {displayTickers.length > 0
+                  ? `${displayTickers.length} stock(s) in watchlist.`
+                  : scannerStocks.length > 0
+                  ? `${scannerStocks.length} selected — save or scan next.`
+                  : sidebarCollapsed
+                  ? "Open sidebar → Scanner & Watchlist."
+                  : "Search stocks in Scanner & Watchlist (left)."}
+              </div>
+            </div>
+          </div>
+
+          <div
+            className={`quickstart-step ${
+              step3Done ? "is-done" : step2Done ? "is-active" : ""
+            }`}
+          >
+            <span className="quickstart-step-num">3</span>
+            <div>
+              <div className="quickstart-step-title">
+                <span>Run Manual Scan</span>
+                {step3Done && <CheckCircleIcon size={13} />}
+              </div>
+              <div className="quickstart-step-desc">
+                {scanOutput
+                  ? `Done: ${scanOutput.buy_candidates.length} BUY · ${scanOutput.sell_candidates.length} SELL`
+                  : "Click Run Manual Scan in sidebar (read-only)."}
+              </div>
+            </div>
           </div>
         </div>
 
@@ -997,11 +1035,11 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                 </div>
                 <div className="st-caption" style={{ margin: 0 }}>
                   {scheduleTier === "OFF" &&
-                    "Scheduled 08:40 AM IST order placement is OFF. Manual Scan remains available 24/7."}
+                    "Scheduled 08:40 AM IST order placement is OFF."}
                   {scheduleTier === "PAPER" &&
-                    "Tier 2A active: Automated pre-market scans (18:30 & 08:15 IST) and simulated 08:40 AM IST Limit AMO + Ledger tracking."}
+                    "Simulated 08:40 AM IST Limit AMO + Ledger tracking active (scans 18:30 & 08:15 IST)."}
                   {scheduleTier === "LIVE" &&
-                    "Tier 2B active: Automated 08:40 AM IST real Zerodha Limit AMO orders using your personal Kite session."}
+                    "Real Zerodha 08:40 AM IST Limit AMO orders active via your Kite session."}
                 </div>
               </div>
 
@@ -1043,10 +1081,10 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                   <div className="st-caption" style={{ marginTop: 6, marginBottom: 0 }}>
                     <LockIcon size={11} />{" "}
                     {!hasPersonalCredentials
-                      ? "LIVE locked: Save your personal Kite API Key & Secret in Broker Integration and connect a daily session."
+                      ? "LIVE locked: Add Kite API Key & Secret in Broker Integration."
                       : !hasActiveSession
-                      ? "LIVE locked: Login to Kite and exchange today's request_token in Broker Integration to unlock."
-                      : "LIVE locked: Reconnect your Kite session to unlock."}
+                      ? "LIVE locked: Connect today's Kite session in Broker Integration."
+                      : "LIVE locked: Reconnect your Kite session."}
                   </div>
                 )}
               </div>
@@ -1064,15 +1102,17 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                   <span>My Saved Watchlist</span>
                   <span className="badge">{displayTickers.length} Stocks</span>
                 </h3>
-                <div className="st-caption" style={{ marginTop: 2 }}>
-                  {scanOutput?.ran_at
-                    ? `Last scanned: ${new Date(scanOutput.ran_at).toLocaleString()} · Strategy: ${
-                        selectedStrategy ? selectedStrategy.StrategyName : "SMA(9)"
-                      } · Market: ${activeMarket}`
-                    : config?.last_watchlist_scan_at
-                    ? `Last daily scan: ${new Date(config.last_watchlist_scan_at).toLocaleString()}`
-                    : "Save your watchlist or click Run Manual Scan to preview entry/exit signals."}
-                </div>
+                {displayTickers.length > 0 && (
+                  <div className="st-caption" style={{ marginTop: 2 }}>
+                    {scanOutput?.ran_at
+                      ? `Last scanned: ${new Date(scanOutput.ran_at).toLocaleString()} · Strategy: ${
+                          selectedStrategy ? selectedStrategy.StrategyName : "SMA(9)"
+                        } · Market: ${activeMarket}`
+                      : config?.last_watchlist_scan_at
+                      ? `Last daily scan: ${new Date(config.last_watchlist_scan_at).toLocaleString()}`
+                      : "Click Run Manual Scan to check entry/exit signals."}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1218,172 +1258,129 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
           </div>
         </section>
 
-        {/* --- 2. Triggered Conditions: Met Entry & Met Exit Tables --- */}
-        <section className="st-section">
-          <div style={{ display: "grid", gap: "1rem" }}>
-            {/* Met Entry Conditions Table */}
-            <div className="st-panel" style={{ marginBottom: 0 }}>
-              <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
-                <div className="row" style={{ gap: 7 }}>
-                  <span className="rule-dot rule-dot--buy" />
-                  <strong style={{ fontSize: "0.95rem" }}>Met Entry Conditions (Pre-Market BUY AMO)</strong>
+        {/* --- 2. Triggered Conditions (shown only after a scan has run) --- */}
+        {scanOutput && (
+          <section className="st-section">
+            {scanOutput.buy_candidates.length === 0 && scanOutput.sell_candidates.length === 0 ? (
+              <div className="st-alert st-alert-info" style={{ marginBottom: 0 }}>
+                <InfoIcon className="st-alert-icon" />
+                <div className="st-alert-content">
+                  No watched stocks currently meet BUY entry or SELL exit conditions.
                 </div>
-                <span className={`badge ${scanOutput && scanOutput.buy_candidates.length > 0 ? "badge-ok" : ""}`}>
-                  {scanOutput ? scanOutput.buy_candidates.length : 0} Ready
-                </span>
               </div>
+            ) : (
+              <div style={{ display: "grid", gap: "1rem" }}>
+                {(
+                  [
+                    {
+                      key: "entry",
+                      title: "Met Entry Conditions (Pre-Market BUY AMO)",
+                      dotClass: "rule-dot--buy",
+                      headerBadgeClass: "badge-ok",
+                      countSuffix: "Ready",
+                      statusLabel: "BUY Ready",
+                      candidates: scanOutput.buy_candidates,
+                      rowBadgeClass: () => "badge-ok",
+                    },
+                    {
+                      key: "exit",
+                      title: "Met Exit Conditions (Pre-Market SELL AMO)",
+                      dotClass: "rule-dot--sell",
+                      headerBadgeClass: "badge-warn",
+                      countSuffix: "Triggered",
+                      statusLabel: "SELL Ready",
+                      candidates: scanOutput.sell_candidates,
+                      rowBadgeClass: (cand: UserScanCandidate) =>
+                        cand.has_open_position ? "badge-err" : "badge-warn",
+                    },
+                  ] as const
+                )
+                  .filter((group) => group.candidates.length > 0)
+                  .map((group) => (
+                    <div key={group.key} className="st-panel" style={{ marginBottom: 0 }}>
+                      <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+                        <div className="row" style={{ gap: 7 }}>
+                          <span className={`rule-dot ${group.dotClass}`} />
+                          <strong style={{ fontSize: "0.95rem" }}>{group.title}</strong>
+                        </div>
+                        <span className={`badge ${group.headerBadgeClass}`}>
+                          {group.candidates.length} {group.countSuffix}
+                        </span>
+                      </div>
 
-              {!scanOutput ? (
-                <div className="st-alert st-alert-info" style={{ marginBottom: 0 }}>
-                  <InfoIcon className="st-alert-icon" />
-                  <div className="st-alert-content">
-                    Save your watchlist or click <strong>Run Manual Scan</strong> to see stocks ready for pre-market BUY AMO orders.
-                  </div>
-                </div>
-              ) : scanOutput.buy_candidates.length === 0 ? (
-                <div className="st-alert st-alert-info" style={{ marginBottom: 0 }}>
-                  <InfoIcon className="st-alert-icon" />
-                  <div className="st-alert-content">
-                    No watched stocks currently meet BUY entry conditions.
-                  </div>
-                </div>
-              ) : (
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Ticker</th>
-                        <th>Signal Date</th>
-                        <th>AMO Limit Price</th>
-                        <th>Pre-Market Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {scanOutput.buy_candidates.map((cand) => {
-                        const cleanCand = normalizeDisplayTicker(cand.ticker, activeMarket);
-                        return (
-                          <tr key={`entry-${cleanCand}-${cand.strategy}`}>
-                            <td>
-                              <strong className="mono">{cleanCand}</strong>
-                            </td>
-                            <td>{cand.signal_date || "-"}</td>
-                            <td>
-                              <strong>
-                                {formatMarketPrice(cand.limit_price ?? cand.close, activeMarket)}
-                              </strong>
-                            </td>
-                            <td>
-                              <span className="badge badge-ok">BUY Ready</span>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-
-            {/* Met Exit Conditions Table */}
-            <div className="st-panel" style={{ marginBottom: 0 }}>
-              <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
-                <div className="row" style={{ gap: 7 }}>
-                  <span className="rule-dot rule-dot--sell" />
-                  <strong style={{ fontSize: "0.95rem" }}>Met Exit Conditions (Pre-Market SELL AMO)</strong>
-                </div>
-                <span className={`badge ${scanOutput && scanOutput.sell_candidates.length > 0 ? "badge-warn" : ""}`}>
-                  {scanOutput ? scanOutput.sell_candidates.length : 0} Triggered
-                </span>
-              </div>
-
-              {!scanOutput ? (
-                <div className="st-alert st-alert-info" style={{ marginBottom: 0 }}>
-                  <InfoIcon className="st-alert-icon" />
-                  <div className="st-alert-content">
-                    Save your watchlist or click <strong>Run Manual Scan</strong> to see stocks ready for pre-market SELL AMO orders.
-                  </div>
-                </div>
-              ) : scanOutput.sell_candidates.length === 0 ? (
-                <div className="st-alert st-alert-info" style={{ marginBottom: 0 }}>
-                  <InfoIcon className="st-alert-icon" />
-                  <div className="st-alert-content">
-                    No watched stocks currently meet SELL exit conditions.
-                  </div>
-                </div>
-              ) : (
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Ticker</th>
-                        <th>Signal Date</th>
-                        <th>AMO Limit Price</th>
-                        <th>Pre-Market Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {scanOutput.sell_candidates.map((cand) => {
-                        const isHeld = Boolean(cand.has_open_position);
-                        const cleanCand = normalizeDisplayTicker(cand.ticker, activeMarket);
-                        return (
-                          <tr key={`exit-${cleanCand}-${cand.strategy}`}>
-                            <td>
-                              <strong className="mono">{cleanCand}</strong>
-                            </td>
-                            <td>{cand.signal_date || "-"}</td>
-                            <td>
-                              <strong>
-                                {formatMarketPrice(cand.limit_price ?? cand.close, activeMarket)}
-                              </strong>
-                            </td>
-                            <td>
-                              <span className={`badge ${isHeld ? "badge-err" : "badge-warn"}`}>
-                                SELL Ready
-                              </span>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {scanOutput &&
-            scanOutput.auto_executed &&
-            scanOutput.executions.some(
-              (ex) => Boolean(ex.ticker) && (ex.executed || (ex.reason && ex.reason !== "Dry-run scan only"))
-            ) && (
-              <div style={{ marginTop: 12 }}>
-                <h4 style={{ margin: "0 0 8px", fontSize: "0.95rem" }}>
-                  Automated Order Executions ({scanOutput.mode} Mode)
-                </h4>
-                {scanOutput.executions
-                  .filter(
-                    (ex) =>
-                      Boolean(ex.ticker) && (ex.executed || (ex.reason && ex.reason !== "Dry-run scan only"))
-                  )
-                  .map((exec, idx) => (
-                    <div
-                      key={`exec-${exec.ticker}-${exec.side}-${idx}`}
-                      className={`st-alert ${exec.executed ? "st-alert-ok" : "st-alert-warn"}`}
-                      style={{ marginBottom: 6 }}
-                    >
-                      <ZapIcon className="st-alert-icon" />
-                      <div className="st-alert-content">
-                        <strong className="mono">{exec.ticker}</strong>
-                        {exec.side ? ` (${exec.side})` : ""}:{" "}
-                        {exec.executed
-                          ? `Order placed (${exec.mode})! Order ID: ${exec.order_id}`
-                          : `Skipped: ${exec.reason || "Not eligible"}`}
+                      <div className="table-wrap">
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>Ticker</th>
+                              <th>Signal Date</th>
+                              <th>AMO Limit Price</th>
+                              <th>Pre-Market Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {group.candidates.map((cand) => {
+                              const cleanCand = normalizeDisplayTicker(cand.ticker, activeMarket);
+                              return (
+                                <tr key={`${group.key}-${cleanCand}-${cand.strategy}`}>
+                                  <td>
+                                    <strong className="mono">{cleanCand}</strong>
+                                  </td>
+                                  <td>{cand.signal_date || "-"}</td>
+                                  <td>
+                                    <strong>
+                                      {formatMarketPrice(cand.limit_price ?? cand.close, activeMarket)}
+                                    </strong>
+                                  </td>
+                                  <td>
+                                    <span className={`badge ${group.rowBadgeClass(cand)}`}>
+                                      {group.statusLabel}
+                                    </span>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
                       </div>
                     </div>
                   ))}
               </div>
             )}
-        </section>
+
+            {scanOutput.auto_executed &&
+              scanOutput.executions.some(
+                (ex) => Boolean(ex.ticker) && (ex.executed || (ex.reason && ex.reason !== "Dry-run scan only"))
+              ) && (
+                <div style={{ marginTop: 12 }}>
+                  <h4 style={{ margin: "0 0 8px", fontSize: "0.95rem" }}>
+                    Automated Order Executions ({scanOutput.mode} Mode)
+                  </h4>
+                  {scanOutput.executions
+                    .filter(
+                      (ex) =>
+                        Boolean(ex.ticker) && (ex.executed || (ex.reason && ex.reason !== "Dry-run scan only"))
+                    )
+                    .map((exec, idx) => (
+                      <div
+                        key={`exec-${exec.ticker}-${exec.side}-${idx}`}
+                        className={`st-alert ${exec.executed ? "st-alert-ok" : "st-alert-warn"}`}
+                        style={{ marginBottom: 6 }}
+                      >
+                        <ZapIcon className="st-alert-icon" />
+                        <div className="st-alert-content">
+                          <strong className="mono">{exec.ticker}</strong>
+                          {exec.side ? ` (${exec.side})` : ""}:{" "}
+                          {exec.executed
+                            ? `Order placed (${exec.mode})! Order ID: ${exec.order_id}`
+                            : `Skipped: ${exec.reason || "Not eligible"}`}
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              )}
+          </section>
+        )}
 
         {adminExecutions && (
           <section className="st-section">
