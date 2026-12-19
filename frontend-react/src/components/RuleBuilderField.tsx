@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangleIcon, CheckCircleIcon, ShieldIcon, XIcon } from "./Icons";
 
 export const METRICS_LIST = [
@@ -65,12 +65,8 @@ export const LOGIC_LIST = [
 
 const METRIC_TOKENS = METRICS_LIST.filter((t) => t !== "Select...");
 const LOGIC_TOKENS = LOGIC_LIST.filter((t) => t !== "Select...");
-const INDICATOR_SUGGESTION_EXAMPLES = PARAM_INDICATORS.map(
-  (spec) => `${spec.tokenPrefix}(${spec.defaultDays})`
-);
 export const WHITELIST_TOKENS: readonly string[] = [
   ...METRIC_TOKENS,
-  ...INDICATOR_SUGGESTION_EXAMPLES,
   ...LOGIC_TOKENS,
 ];
 
@@ -452,10 +448,9 @@ export function validateRuleSyntax(
   }
 }
 
-interface SuggestionItem {
-  label: string;
-  token: string;
-}
+type SuggestionItem =
+  | { kind: "token"; key: string; label: string; token: string }
+  | { kind: "param"; key: string; label: string; spec: ParamIndicatorSpec };
 
 function resolveDynamicToken(query: string): string | null {
   const q = query.trim();
@@ -505,19 +500,37 @@ function buildSuggestions(query: string): SuggestionItem[] {
   const dynamicTok = resolveDynamicToken(q);
   if (dynamicTok) {
     const label = NUMBER_FULL_RE.test(dynamicTok) ? `Use number: ${dynamicTok}` : dynamicTok;
-    exact.push({ label, token: dynamicTok });
+    exact.push({ kind: "token", key: `tok:${dynamicTok}`, label, token: dynamicTok });
     seenTokens.add(dynamicTok);
   }
 
   for (const tok of WHITELIST_TOKENS) {
     if (seenTokens.has(tok)) continue;
     const low = tok.toLowerCase();
+    const item: SuggestionItem = { kind: "token", key: `tok:${tok}`, label: tok, token: tok };
     if (low === qLow) {
-      exact.push({ label: tok, token: tok });
+      exact.push(item);
     } else if (low.startsWith(qLow)) {
-      starts.push({ label: tok, token: tok });
+      starts.push(item);
     } else if (low.includes(qLow)) {
-      contains.push({ label: tok, token: tok });
+      contains.push(item);
+    }
+  }
+
+  for (const spec of PARAM_INDICATORS) {
+    const prefixLow = spec.tokenPrefix.toLowerCase();
+    const item: SuggestionItem = {
+      kind: "param",
+      key: `param:${spec.id}`,
+      label: spec.label,
+      spec,
+    };
+    if (prefixLow === qLow) {
+      exact.push(item);
+    } else if (prefixLow.startsWith(qLow)) {
+      starts.push(item);
+    } else if (prefixLow.includes(qLow)) {
+      contains.push(item);
     }
   }
 
@@ -530,6 +543,7 @@ function isAllowedTypingPrefix(raw: string): boolean {
   const low = trimmed.toLowerCase();
 
   if (WHITELIST_TOKENS.some((t) => t.toLowerCase().includes(low))) return true;
+  if (PARAM_INDICATORS.some((spec) => spec.tokenPrefix.toLowerCase().includes(low))) return true;
   if (TYPING_KEYWORD_PREFIXES.some((p) => p.includes(low))) return true;
   if (NUMBER_PREFIX_RE.test(trimmed)) return true;
   if (INDICATOR_PREFIX_RE.test(trimmed)) return true;
@@ -565,16 +579,31 @@ export const RuleBuilderField: React.FC<RuleBuilderFieldProps> = ({
   const [pendingNumberMode, setPendingNumberMode] = useState(false);
   const [pendingNumberVal, setPendingNumberVal] = useState("50");
   const [query, setQuery] = useState("");
+  const [insertIndex, setInsertIndex] = useState<number | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
   const [blockedMsg, setBlockedMsg] = useState<string | null>(null);
+  const tokensBoxRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const paramInputRef = useRef<HTMLInputElement>(null);
   const blurTimerRef = useRef<number | null>(null);
+  const lastCommittedValueRef = useRef(value);
 
   const tokens = useMemo(() => tokenizeRuleString(value).tokens, [value]);
+  const effectiveInsertIndex =
+    insertIndex === null ? tokens.length : Math.max(0, Math.min(insertIndex, tokens.length));
+  const isMidInsert = effectiveInsertIndex < tokens.length;
   const suggestions = useMemo(() => buildSuggestions(query), [query]);
   const acVisible = suggestions.length > 0;
   const syntaxWarning = useMemo(() => validateRuleSyntax(value, side, false), [value, side]);
+
+  useEffect(() => {
+    if (value !== lastCommittedValueRef.current) {
+      lastCommittedValueRef.current = value;
+      setInsertIndex(null);
+      setQuery("");
+      setActiveIdx(0);
+    }
+  }, [value]);
 
   function cancelBlurTimer() {
     if (blurTimerRef.current !== null) {
@@ -584,22 +613,121 @@ export const RuleBuilderField: React.FC<RuleBuilderFieldProps> = ({
   }
 
   function commitTokens(nextTokens: string[]) {
-    onChange(nextTokens.join(" "));
+    const nextValue = nextTokens.join(" ");
+    lastCommittedValueRef.current = nextValue;
+    onChange(nextValue);
   }
 
-  function appendToken(token: string) {
-    if (token === "Select...") return;
+  function insertTokens(newTokens: string[]) {
+    const valid = newTokens.filter((t) => t && t !== "Select...");
+    if (valid.length === 0) return;
     cancelBlurTimer();
-    commitTokens([...tokens, token]);
+    const pos = effectiveInsertIndex;
+    const nextTokens = [...tokens.slice(0, pos), ...valid, ...tokens.slice(pos)];
+    commitTokens(nextTokens);
+    const nextPos = pos + valid.length;
+    setInsertIndex(nextPos >= nextTokens.length ? null : nextPos);
     setQuery("");
     setActiveIdx(0);
     setBlockedMsg(null);
   }
 
+  function appendToken(token: string) {
+    insertTokens([token]);
+  }
+
+  function moveCursorTo(pos: number | null) {
+    cancelBlurTimer();
+    setInsertIndex(pos !== null && pos >= tokens.length ? null : pos);
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+  }
+
+  function getInsertIndexFromPoint(clientX: number, clientY: number): number | null {
+    const box = tokensBoxRef.current;
+    if (!box) return null;
+    const chipNodes = Array.from(box.querySelectorAll<HTMLElement>("[data-token-idx]"));
+    if (chipNodes.length === 0) return null;
+
+    type ChipRect = { idx: number; rect: DOMRect; midY: number };
+    const chips: ChipRect[] = chipNodes
+      .map((el) => {
+        const idx = Number(el.dataset.tokenIdx);
+        const rect = el.getBoundingClientRect();
+        return { idx, rect, midY: rect.top + rect.height / 2 };
+      })
+      .filter((c) => Number.isInteger(c.idx));
+
+    if (chips.length === 0) return null;
+
+    const rows: Array<{ top: number; bottom: number; midY: number; chips: ChipRect[] }> = [];
+    for (const chip of chips) {
+      const lastRow = rows[rows.length - 1];
+      if (lastRow && Math.abs(chip.midY - lastRow.midY) <= chip.rect.height * 0.6) {
+        lastRow.chips.push(chip);
+        lastRow.top = Math.min(lastRow.top, chip.rect.top);
+        lastRow.bottom = Math.max(lastRow.bottom, chip.rect.bottom);
+        lastRow.midY = (lastRow.top + lastRow.bottom) / 2;
+      } else {
+        rows.push({
+          top: chip.rect.top,
+          bottom: chip.rect.bottom,
+          midY: chip.midY,
+          chips: [chip],
+        });
+      }
+    }
+
+    const lastRow = rows[rows.length - 1];
+    if (clientY > lastRow.bottom + 8) {
+      return null;
+    }
+
+    let targetRow = rows.find((r) => clientY >= r.top - 3 && clientY <= r.bottom + 3);
+    if (!targetRow) {
+      targetRow = rows.reduce((best, r) =>
+        Math.abs(clientY - r.midY) < Math.abs(clientY - best.midY) ? r : best
+      );
+    }
+
+    for (const chip of targetRow.chips) {
+      const midX = chip.rect.left + chip.rect.width / 2;
+      if (clientX <= midX) {
+        return chip.idx;
+      }
+    }
+
+    const afterRow = targetRow.chips[targetRow.chips.length - 1].idx + 1;
+    return afterRow >= tokens.length ? null : afterRow;
+  }
+
   function removeTokenAt(index: number) {
     cancelBlurTimer();
-    commitTokens(tokens.filter((_, idx) => idx !== index));
+    const nextTokens = tokens.filter((_, idx) => idx !== index);
+    commitTokens(nextTokens);
+    setInsertIndex(index >= nextTokens.length ? null : index);
     setBlockedMsg(null);
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+  }
+
+  function openPendingParam(spec: ParamIndicatorSpec, fromDropdown = false) {
+    cancelBlurTimer();
+    setPendingNumberMode(false);
+    setPendingParam(spec);
+    setPendingDays(String(spec.defaultDays));
+    if (fromDropdown) {
+      setMetricVal(spec.id);
+    }
+    setQuery("");
+    setActiveIdx(0);
+    setBlockedMsg(null);
+    requestAnimationFrame(() => {
+      paramInputRef.current?.focus();
+      paramInputRef.current?.select();
+    });
   }
 
   function handleQueryChange(nextRaw: string) {
@@ -616,6 +744,7 @@ export const RuleBuilderField: React.FC<RuleBuilderFieldProps> = ({
       const lowSpace = nextRaw.toLowerCase();
       const longerContains =
         WHITELIST_TOKENS.some((t) => t.toLowerCase().includes(lowSpace)) ||
+        PARAM_INDICATORS.some((spec) => spec.tokenPrefix.toLowerCase().includes(lowSpace)) ||
         TYPING_KEYWORD_PREFIXES.some((p) => p.includes(lowSpace)) ||
         ARM_LIMIT_PREFIX_RE.test(trimmed) ||
         LOCK_PROFIT_PREFIX_RE.test(trimmed);
@@ -654,8 +783,12 @@ export const RuleBuilderField: React.FC<RuleBuilderFieldProps> = ({
     setActiveIdx(0);
   }
 
-  function applySuggestion(token: string) {
-    appendToken(token);
+  function applySuggestion(item: SuggestionItem) {
+    if (item.kind === "param") {
+      openPendingParam(item.spec);
+      return;
+    }
+    appendToken(item.token);
     requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
@@ -717,7 +850,8 @@ export const RuleBuilderField: React.FC<RuleBuilderFieldProps> = ({
             style={{ padding: "2px 8px", fontSize: "0.72rem" }}
             onClick={() => {
               cancelBlurTimer();
-              onChange("");
+              commitTokens([]);
+              setInsertIndex(null);
               setQuery("");
               setBlockedMsg(null);
             }}
@@ -738,15 +872,7 @@ export const RuleBuilderField: React.FC<RuleBuilderFieldProps> = ({
               const chosen = e.target.value;
               const paramSpec = PARAM_INDICATOR_BY_ID.get(chosen);
               if (paramSpec) {
-                setPendingNumberMode(false);
-                setPendingParam(paramSpec);
-                setPendingDays(String(paramSpec.defaultDays));
-                setMetricVal(chosen);
-                setBlockedMsg(null);
-                requestAnimationFrame(() => {
-                  paramInputRef.current?.focus();
-                  paramInputRef.current?.select();
-                });
+                openPendingParam(paramSpec, true);
                 return;
               }
               if (chosen === CUSTOM_NUMBER_OPTION) {
@@ -927,104 +1053,160 @@ export const RuleBuilderField: React.FC<RuleBuilderFieldProps> = ({
 
       <div className="rule-field-wrap">
         <div
+          ref={tokensBoxRef}
           className="rule-tokens-box"
           style={{ minHeight: heightPx }}
-          onClick={() => inputRef.current?.focus()}
+          onClick={(e) => {
+            moveCursorTo(getInsertIndexFromPoint(e.clientX, e.clientY));
+          }}
         >
-          {tokens.map((tok, idx) => (
-            <span key={`${tok}-${idx}`} className={`rule-token-chip ${getChipModifier(tok)}`}>
-              <span>{tok}</span>
-              <button
-                type="button"
-                aria-label={`Remove ${tok}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  removeTokenAt(idx);
-                }}
-              >
-                ×
-              </button>
-            </span>
-          ))}
-
-          <input
-            ref={inputRef}
-            id={inputId}
-            className="rule-token-input"
-            aria-label={`${heading} Rule Text`}
-            value={query}
-            autoComplete="off"
-            spellCheck={false}
-            placeholder={
-              tokens.length === 0 ? placeholder : "Type metric, logic, indicator, or number..."
-            }
-            onFocus={() => cancelBlurTimer()}
-            onChange={(e) => handleQueryChange(e.target.value)}
-            onPaste={(e) => {
-              e.preventDefault();
-              cancelBlurTimer();
-              const pasted = e.clipboardData.getData("text");
-              const parsed = tokenizeRuleString(pasted);
-              if (parsed.tokens.length > 0 && parsed.invalidParts.length === 0) {
-                commitTokens([...tokens, ...parsed.tokens]);
-                setQuery("");
-                setBlockedMsg(null);
-              } else {
-                const detail =
-                  parsed.invalidParts.length > 0
-                    ? `Blocked unsupported text: ${parsed.invalidParts.slice(0, 3).join(", ")}.`
-                    : "Paste blocked: only whitelisted rule tokens are allowed.";
-                setBlockedMsg(detail);
-              }
-            }}
-            onBlur={() => {
-              cancelBlurTimer();
-              blurTimerRef.current = window.setTimeout(() => {
-                blurTimerRef.current = null;
-                const liveVal = (inputRef.current?.value ?? "").trim();
-                if (liveVal) {
-                  const resolved =
-                    WHITELIST_TOKENS.find((t) => t.toLowerCase() === liveVal.toLowerCase()) ||
-                    resolveDynamicToken(liveVal);
-                  if (resolved) {
-                    appendToken(resolved);
-                    return;
-                  }
+          {(() => {
+            const tokenInputEl = (
+              <input
+                key="rule-token-input"
+                ref={inputRef}
+                id={inputId}
+                className={`rule-token-input ${isMidInsert ? "rule-token-input--inline" : ""}`}
+                style={
+                  isMidInsert ? { width: `${Math.max(query.length + 1, 2)}ch` } : undefined
                 }
-                setQuery("");
-                setActiveIdx(0);
-              }, 120);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Backspace" && !query && tokens.length > 0) {
-                e.preventDefault();
-                removeTokenAt(tokens.length - 1);
-                return;
+                aria-label={`${heading} Rule Text`}
+                value={query}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={
+                  isMidInsert
+                    ? ""
+                    : tokens.length === 0
+                    ? placeholder
+                    : "Type metric, logic, indicator, or number..."
+                }
+                onClick={(e) => e.stopPropagation()}
+                onFocus={() => cancelBlurTimer()}
+                onChange={(e) => handleQueryChange(e.target.value)}
+                onPaste={(e) => {
+                  e.preventDefault();
+                  cancelBlurTimer();
+                  const pasted = e.clipboardData.getData("text");
+                  const parsed = tokenizeRuleString(pasted);
+                  if (parsed.tokens.length > 0 && parsed.invalidParts.length === 0) {
+                    insertTokens(parsed.tokens);
+                  } else {
+                    const detail =
+                      parsed.invalidParts.length > 0
+                        ? `Blocked unsupported text: ${parsed.invalidParts.slice(0, 3).join(", ")}.`
+                        : "Paste blocked: only whitelisted rule tokens are allowed.";
+                    setBlockedMsg(detail);
+                  }
+                }}
+                onBlur={() => {
+                  cancelBlurTimer();
+                  blurTimerRef.current = window.setTimeout(() => {
+                    blurTimerRef.current = null;
+                    if (document.activeElement === inputRef.current) return;
+                    const liveVal = (inputRef.current?.value ?? "").trim();
+                    if (liveVal) {
+                      const resolved =
+                        WHITELIST_TOKENS.find((t) => t.toLowerCase() === liveVal.toLowerCase()) ||
+                        resolveDynamicToken(liveVal);
+                      if (resolved) {
+                        appendToken(resolved);
+                        return;
+                      }
+                    }
+                    setQuery("");
+                    setActiveIdx(0);
+                  }, 120);
+                }}
+                onKeyDown={(e) => {
+                  if (!query) {
+                    if (e.key === "Backspace" && effectiveInsertIndex > 0) {
+                      e.preventDefault();
+                      removeTokenAt(effectiveInsertIndex - 1);
+                      return;
+                    }
+                    if (e.key === "Delete" && effectiveInsertIndex < tokens.length) {
+                      e.preventDefault();
+                      removeTokenAt(effectiveInsertIndex);
+                      return;
+                    }
+                    if (!acVisible && e.key === "ArrowLeft" && effectiveInsertIndex > 0) {
+                      e.preventDefault();
+                      moveCursorTo(effectiveInsertIndex - 1);
+                      return;
+                    }
+                    if (!acVisible && e.key === "ArrowRight" && effectiveInsertIndex < tokens.length) {
+                      e.preventDefault();
+                      moveCursorTo(effectiveInsertIndex + 1);
+                      return;
+                    }
+                    if (!acVisible && e.key === "Home" && tokens.length > 0) {
+                      e.preventDefault();
+                      moveCursorTo(0);
+                      return;
+                    }
+                    if (!acVisible && e.key === "End") {
+                      e.preventDefault();
+                      moveCursorTo(null);
+                      return;
+                    }
+                  }
+                  if (!acVisible) return;
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setActiveIdx((prev) => (prev + 1) % suggestions.length);
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setActiveIdx((prev) => (prev - 1 + suggestions.length) % suggestions.length);
+                  } else if (e.key === "Tab" || e.key === "Enter") {
+                    e.preventDefault();
+                    applySuggestion(suggestions[activeIdx]);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setQuery("");
+                    setBlockedMsg(null);
+                  }
+                }}
+              />
+            );
+
+            const renderedItems: React.ReactNode[] = [];
+            tokens.forEach((tok, idx) => {
+              if (idx === effectiveInsertIndex) {
+                renderedItems.push(tokenInputEl);
               }
-              if (!acVisible) return;
-              if (e.key === "ArrowDown") {
-                e.preventDefault();
-                setActiveIdx((prev) => (prev + 1) % suggestions.length);
-              } else if (e.key === "ArrowUp") {
-                e.preventDefault();
-                setActiveIdx((prev) => (prev - 1 + suggestions.length) % suggestions.length);
-              } else if (e.key === "Tab" || e.key === "Enter") {
-                e.preventDefault();
-                applySuggestion(suggestions[activeIdx].token);
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                setQuery("");
-                setBlockedMsg(null);
-              }
-            }}
-          />
+              renderedItems.push(
+                <span
+                  key={`${tok}-${idx}`}
+                  data-token-idx={idx}
+                  className={`rule-token-chip ${getChipModifier(tok)}`}
+                >
+                  <span>{tok}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${tok}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeTokenAt(idx);
+                    }}
+                  >
+                    ×
+                  </button>
+                </span>
+              );
+            });
+            if (effectiveInsertIndex >= tokens.length) {
+              renderedItems.push(tokenInputEl);
+            }
+            return renderedItems;
+          })()}
         </div>
 
         {acVisible && (
           <div className="rule-ac-popup" role="listbox">
             {suggestions.map((item, idx) => (
               <button
-                key={item.token}
+                key={item.key}
                 type="button"
                 role="option"
                 aria-selected={idx === activeIdx}
@@ -1032,7 +1214,7 @@ export const RuleBuilderField: React.FC<RuleBuilderFieldProps> = ({
                 onMouseEnter={() => setActiveIdx(idx)}
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  applySuggestion(item.token);
+                  applySuggestion(item);
                 }}
               >
                 {item.label}

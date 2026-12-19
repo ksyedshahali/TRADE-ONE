@@ -38,6 +38,7 @@ import {
   ZapIcon,
 } from "./Icons";
 import { TickerMultiSelect } from "./TickerMultiSelect";
+import { formatStockDate } from "../utils/format";
 
 const MARKET_OPTIONS: Array<{ label: string; code: MarketCode }> = [
   { label: "India (NSE)", code: "NSE" },
@@ -597,9 +598,40 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
           new Set((scanOutput?.evaluated || []).map((e) => normalizeDisplayTicker(e.ticker, activeMarket)))
         );
 
-  const step1Done = Boolean(selectedStrategy);
-  const step2Done = displayTickers.length > 0 || scannerStocks.length > 0;
-  const step3Done = Boolean(scanOutput);
+  const triggeredCandidateGroups = scanOutput
+    ? (
+        [
+          {
+            key: "entry",
+            title: "Met Entry Conditions (Pre-Market BUY AMO)",
+            dotClass: "rule-dot--buy",
+            headerBadgeClass: "badge-ok",
+            countSuffix: "Ready",
+            statusLabel: "BUY Ready",
+            candidates: scanOutput.buy_candidates,
+            rowBadgeClass: () => "badge-ok",
+          },
+          {
+            key: "exit",
+            title: "Met Exit Conditions (Pre-Market SELL AMO)",
+            dotClass: "rule-dot--sell",
+            headerBadgeClass: "badge-warn",
+            countSuffix: "Triggered",
+            statusLabel: "SELL Ready",
+            candidates: scanOutput.sell_candidates,
+            rowBadgeClass: (cand: UserScanCandidate) =>
+              cand.has_open_position ? "badge-err" : "badge-warn",
+          },
+        ] as const
+      ).filter((group) => group.candidates.length > 0)
+    : [];
+
+  const autoExecutions =
+    scanOutput && scanOutput.auto_executed
+      ? scanOutput.executions.filter(
+          (ex) => Boolean(ex.ticker) && (ex.executed || (ex.reason && ex.reason !== "Dry-run scan only"))
+        )
+      : [];
 
   return (
     <div className="app-shell">
@@ -734,7 +766,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
             onChange={setScannerStocks}
             placeholder={
               scannerMarket === "US"
-                ? "Enter US stocks (e.g. AAPL, NVDA, MSFT)..."
+                ? "Search US stocks (e.g. AAPL, Apple, NVDA, MSFT)..."
                 : "Search NSE stocks (e.g. TCS, RELIANCE, DMART)..."
             }
             market={scannerMarket}
@@ -919,66 +951,6 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
             <span className="badge">
               Strategy: {selectedStrategy ? selectedStrategy.StrategyName : "SMA(9)"}
             </span>
-          </div>
-        </div>
-
-        {/* 1-2-3 Quick-Start Guide */}
-        <div className="quickstart-steps" aria-label="Quick start steps">
-          <div className={`quickstart-step ${step1Done ? "is-done" : "is-active"}`}>
-            <span className="quickstart-step-num">1</span>
-            <div>
-              <div className="quickstart-step-title">
-                <span>Pick Strategy</span>
-                {step1Done && <CheckCircleIcon size={13} />}
-              </div>
-              <div className="quickstart-step-desc">
-                {selectedStrategy
-                  ? `Active: ${selectedStrategy.StrategyName}`
-                  : "Save a strategy in Backtester (or uses default SMA(9))."}
-              </div>
-            </div>
-          </div>
-
-          <div
-            className={`quickstart-step ${
-              step2Done ? "is-done" : step1Done ? "is-active" : ""
-            }`}
-          >
-            <span className="quickstart-step-num">2</span>
-            <div>
-              <div className="quickstart-step-title">
-                <span>Select Stocks</span>
-                {step2Done && <CheckCircleIcon size={13} />}
-              </div>
-              <div className="quickstart-step-desc">
-                {displayTickers.length > 0
-                  ? `${displayTickers.length} stock(s) in watchlist.`
-                  : scannerStocks.length > 0
-                  ? `${scannerStocks.length} selected — save or scan next.`
-                  : sidebarCollapsed
-                  ? "Open sidebar → Scanner & Watchlist."
-                  : "Search stocks in Scanner & Watchlist (left)."}
-              </div>
-            </div>
-          </div>
-
-          <div
-            className={`quickstart-step ${
-              step3Done ? "is-done" : step2Done ? "is-active" : ""
-            }`}
-          >
-            <span className="quickstart-step-num">3</span>
-            <div>
-              <div className="quickstart-step-title">
-                <span>Run Manual Scan</span>
-                {step3Done && <CheckCircleIcon size={13} />}
-              </div>
-              <div className="quickstart-step-desc">
-                {scanOutput
-                  ? `Done: ${scanOutput.buy_candidates.length} BUY · ${scanOutput.sell_candidates.length} SELL`
-                  : "Click Run Manual Scan in sidebar (read-only)."}
-              </div>
-            </div>
           </div>
         </div>
 
@@ -1193,7 +1165,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                           <td>
                             <strong className="mono">{cleanSym}</strong>
                           </td>
-                          <td>{item?.signal_date || "-"}</td>
+                          <td>{formatStockDate(item?.signal_date)}</td>
                           <td>{formatMarketPrice(item?.close, activeMarket)}</td>
                           <td>
                             <span
@@ -1258,127 +1230,86 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
           </div>
         </section>
 
-        {/* --- 2. Triggered Conditions (shown only after a scan has run) --- */}
-        {scanOutput && (
+        {/* --- 2. Triggered Conditions (shown only when candidates or executions exist) --- */}
+        {(triggeredCandidateGroups.length > 0 || autoExecutions.length > 0) && (
           <section className="st-section">
-            {scanOutput.buy_candidates.length === 0 && scanOutput.sell_candidates.length === 0 ? (
-              <div className="st-alert st-alert-info" style={{ marginBottom: 0 }}>
-                <InfoIcon className="st-alert-icon" />
-                <div className="st-alert-content">
-                  No watched stocks currently meet BUY entry or SELL exit conditions.
-                </div>
-              </div>
-            ) : (
+            {triggeredCandidateGroups.length > 0 && (
               <div style={{ display: "grid", gap: "1rem" }}>
-                {(
-                  [
-                    {
-                      key: "entry",
-                      title: "Met Entry Conditions (Pre-Market BUY AMO)",
-                      dotClass: "rule-dot--buy",
-                      headerBadgeClass: "badge-ok",
-                      countSuffix: "Ready",
-                      statusLabel: "BUY Ready",
-                      candidates: scanOutput.buy_candidates,
-                      rowBadgeClass: () => "badge-ok",
-                    },
-                    {
-                      key: "exit",
-                      title: "Met Exit Conditions (Pre-Market SELL AMO)",
-                      dotClass: "rule-dot--sell",
-                      headerBadgeClass: "badge-warn",
-                      countSuffix: "Triggered",
-                      statusLabel: "SELL Ready",
-                      candidates: scanOutput.sell_candidates,
-                      rowBadgeClass: (cand: UserScanCandidate) =>
-                        cand.has_open_position ? "badge-err" : "badge-warn",
-                    },
-                  ] as const
-                )
-                  .filter((group) => group.candidates.length > 0)
-                  .map((group) => (
-                    <div key={group.key} className="st-panel" style={{ marginBottom: 0 }}>
-                      <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
-                        <div className="row" style={{ gap: 7 }}>
-                          <span className={`rule-dot ${group.dotClass}`} />
-                          <strong style={{ fontSize: "0.95rem" }}>{group.title}</strong>
-                        </div>
-                        <span className={`badge ${group.headerBadgeClass}`}>
-                          {group.candidates.length} {group.countSuffix}
-                        </span>
+                {triggeredCandidateGroups.map((group) => (
+                  <div key={group.key} className="st-panel" style={{ marginBottom: 0 }}>
+                    <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+                      <div className="row" style={{ gap: 7 }}>
+                        <span className={`rule-dot ${group.dotClass}`} />
+                        <strong style={{ fontSize: "0.95rem" }}>{group.title}</strong>
                       </div>
-
-                      <div className="table-wrap">
-                        <table>
-                          <thead>
-                            <tr>
-                              <th>Ticker</th>
-                              <th>Signal Date</th>
-                              <th>AMO Limit Price</th>
-                              <th>Pre-Market Status</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {group.candidates.map((cand) => {
-                              const cleanCand = normalizeDisplayTicker(cand.ticker, activeMarket);
-                              return (
-                                <tr key={`${group.key}-${cleanCand}-${cand.strategy}`}>
-                                  <td>
-                                    <strong className="mono">{cleanCand}</strong>
-                                  </td>
-                                  <td>{cand.signal_date || "-"}</td>
-                                  <td>
-                                    <strong>
-                                      {formatMarketPrice(cand.limit_price ?? cand.close, activeMarket)}
-                                    </strong>
-                                  </td>
-                                  <td>
-                                    <span className={`badge ${group.rowBadgeClass(cand)}`}>
-                                      {group.statusLabel}
-                                    </span>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
+                      <span className={`badge ${group.headerBadgeClass}`}>
+                        {group.candidates.length} {group.countSuffix}
+                      </span>
                     </div>
-                  ))}
+
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Ticker</th>
+                            <th>Signal Date</th>
+                            <th>AMO Limit Price</th>
+                            <th>Pre-Market Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {group.candidates.map((cand) => {
+                            const cleanCand = normalizeDisplayTicker(cand.ticker, activeMarket);
+                            return (
+                              <tr key={`${group.key}-${cleanCand}-${cand.strategy}`}>
+                                <td>
+                                  <strong className="mono">{cleanCand}</strong>
+                                </td>
+                                <td>{formatStockDate(cand.signal_date)}</td>
+                                <td>
+                                  <strong>
+                                    {formatMarketPrice(cand.limit_price ?? cand.close, activeMarket)}
+                                  </strong>
+                                </td>
+                                <td>
+                                  <span className={`badge ${group.rowBadgeClass(cand)}`}>
+                                    {group.statusLabel}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
 
-            {scanOutput.auto_executed &&
-              scanOutput.executions.some(
-                (ex) => Boolean(ex.ticker) && (ex.executed || (ex.reason && ex.reason !== "Dry-run scan only"))
-              ) && (
-                <div style={{ marginTop: 12 }}>
-                  <h4 style={{ margin: "0 0 8px", fontSize: "0.95rem" }}>
-                    Automated Order Executions ({scanOutput.mode} Mode)
-                  </h4>
-                  {scanOutput.executions
-                    .filter(
-                      (ex) =>
-                        Boolean(ex.ticker) && (ex.executed || (ex.reason && ex.reason !== "Dry-run scan only"))
-                    )
-                    .map((exec, idx) => (
-                      <div
-                        key={`exec-${exec.ticker}-${exec.side}-${idx}`}
-                        className={`st-alert ${exec.executed ? "st-alert-ok" : "st-alert-warn"}`}
-                        style={{ marginBottom: 6 }}
-                      >
-                        <ZapIcon className="st-alert-icon" />
-                        <div className="st-alert-content">
-                          <strong className="mono">{exec.ticker}</strong>
-                          {exec.side ? ` (${exec.side})` : ""}:{" "}
-                          {exec.executed
-                            ? `Order placed (${exec.mode})! Order ID: ${exec.order_id}`
-                            : `Skipped: ${exec.reason || "Not eligible"}`}
-                        </div>
-                      </div>
-                    ))}
-                </div>
-              )}
+            {scanOutput && autoExecutions.length > 0 && (
+              <div style={{ marginTop: triggeredCandidateGroups.length > 0 ? 12 : 0 }}>
+                <h4 style={{ margin: "0 0 8px", fontSize: "0.95rem" }}>
+                  Automated Order Executions ({scanOutput.mode} Mode)
+                </h4>
+                {autoExecutions.map((exec, idx) => (
+                  <div
+                    key={`exec-${exec.ticker}-${exec.side}-${idx}`}
+                    className={`st-alert ${exec.executed ? "st-alert-ok" : "st-alert-warn"}`}
+                    style={{ marginBottom: 6 }}
+                  >
+                    <ZapIcon className="st-alert-icon" />
+                    <div className="st-alert-content">
+                      <strong className="mono">{exec.ticker}</strong>
+                      {exec.side ? ` (${exec.side})` : ""}:{" "}
+                      {exec.executed
+                        ? `Order placed (${exec.mode})! Order ID: ${exec.order_id}`
+                        : `Skipped: ${exec.reason || "Not eligible"}`}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
         )}
 
@@ -1455,12 +1386,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
             </button>
           </div>
 
-          {trades.length === 0 ? (
-            <div className="st-alert st-alert-info">
-              <InfoIcon className="st-alert-icon" />
-              <div className="st-alert-content">No confirmed strategy trades logged yet.</div>
-            </div>
-          ) : (
+          {trades.length > 0 && (
             <div className="table-wrap">
               <table>
                 <thead>
@@ -1485,9 +1411,9 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                       <td>
                         <strong className="mono">{tr.Ticker}</strong>
                       </td>
-                      <td>{tr["Entry Date"] || "-"}</td>
+                      <td>{formatStockDate(tr["Entry Date"])}</td>
                       <td>{tr["Entry Price"] !== null ? tr["Entry Price"].toFixed(2) : "-"}</td>
-                      <td>{tr["Exit Date"] || "-"}</td>
+                      <td>{formatStockDate(tr["Exit Date"])}</td>
                       <td>{tr["Exit Price"] !== null ? tr["Exit Price"].toFixed(2) : "-"}</td>
                       <td
                         style={{
@@ -1557,7 +1483,7 @@ export const BrokerAutoTradeView: React.FC<BrokerAutoTradeViewProps> = ({
                         </td>
                         <td>{ord.order_type ?? "-"}</td>
                         <td>{ord.variety ?? "-"}</td>
-                        <td>{ord.order_timestamp ?? "-"}</td>
+                        <td>{formatStockDate(ord.order_timestamp as string | number | null | undefined)}</td>
                       </tr>
                     ))}
                   </tbody>

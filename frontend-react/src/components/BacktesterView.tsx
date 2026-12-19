@@ -18,6 +18,7 @@ import {
   api,
 } from "../api";
 import { getChartTheme, useTheme } from "../theme";
+import { formatStockDate } from "../utils/format";
 import {
   ActivityIcon,
   AlertCircleIcon,
@@ -85,6 +86,16 @@ export interface BacktestSnapshot {
   response: BacktestResponse;
   viewMode: "data" | "backtest";
   tfLabel: string;
+  market: MarketCode;
+}
+
+function formatAmount(value: number, market: MarketCode, includeCurrency = true): string {
+  const isUs = market === "US";
+  const formatted = Number(value).toLocaleString(isUs ? "en-US" : "en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return includeCurrency ? `${isUs ? "$" : "₹"}${formatted}` : formatted;
 }
 
 interface BacktesterViewProps {
@@ -202,6 +213,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
         response: resp,
         viewMode: dataOnly ? "data" : "backtest",
         tfLabel,
+        market: state.market,
       });
       setSelectedTickerIdx(0);
 
@@ -222,6 +234,10 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
   }
 
   const snapshot = lastSnapshot;
+  const snapshotMarket: MarketCode = snapshot?.market || state.market;
+  const isUsMarket = state.market === "US";
+  const currencySymbol = isUsMarket ? "$" : "₹";
+  const snapLocale = snapshotMarket === "US" ? "en-US" : "en-IN";
   const payload = snapshot?.response || null;
   const items = payload?.items || [];
   const loadedItems = items.filter((it) => it.data_found);
@@ -266,7 +282,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
     return activeItem.results.trades.map((trade, idx) => {
       equity = equity * (1 + (trade["P&L (%)"] || 0) / 100);
       return {
-        label: trade["Exit Date"] || `Trade ${idx + 1}`,
+        label: formatStockDate(trade["Exit Date"]) || `Trade ${idx + 1}`,
         equity: Number(equity.toFixed(2)),
       };
     });
@@ -325,7 +341,13 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
             label="Enter / Search Stock Ticker(s)"
             value={state.tickers}
             onChange={(next) => onChangeState((prev) => ({ ...prev, tickers: next }))}
-            placeholder="Search NSE stocks (e.g. TCS, RELIANCE, RUBICON)..."
+            placeholder={
+              state.market === "US"
+                ? "Search US stocks (e.g. AAPL, Apple, NVDA, MSFT)..."
+                : state.market === "BSE"
+                ? "Search BSE stocks (e.g. TCS, RELIANCE, INFY)..."
+                : "Search NSE stocks (e.g. TCS, RELIANCE, RUBICON)..."
+            }
             market={state.market}
           />
 
@@ -457,7 +479,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
           {state.allocationStrategy !== "Skip Capital Allocation" && (
             <>
               <div className="field">
-                <label htmlFor="sb-total-cap">Total Starting Capital (₹)</label>
+                <label htmlFor="sb-total-cap">Total Starting Capital ({currencySymbol})</label>
                 <input
                   id="sb-total-cap"
                   type="number"
@@ -475,7 +497,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
 
               {state.allocationStrategy === "Fixed Limit Per Stock" && (
                 <div className="field">
-                  <label htmlFor="sb-fixed-limit">Fixed Limit Per Stock (₹)</label>
+                  <label htmlFor="sb-fixed-limit">Fixed Limit Per Stock ({currencySymbol})</label>
                   <input
                     id="sb-fixed-limit"
                     type="number"
@@ -683,6 +705,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                                   dataKey="Date"
                                   stroke={chartColors.axis}
                                   tick={{ fill: chartColors.axis, fontSize: 11 }}
+                                  tickFormatter={(val) => formatStockDate(String(val))}
                                   minTickGap={30}
                                 />
                                 <YAxis
@@ -691,6 +714,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                                   domain={["auto", "auto"]}
                                 />
                                 <Tooltip
+                                  labelFormatter={(label) => formatStockDate(String(label))}
                                   contentStyle={{
                                     background: chartColors.tooltipBg,
                                     border: `1px solid ${chartColors.tooltipBorder}`,
@@ -727,12 +751,12 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                             <tbody>
                               {item.ohlcv.map((row, idx) => (
                                 <tr key={`${row.Date}-${idx}`}>
-                                  <td>{row.Date}</td>
+                                  <td>{formatStockDate(row.Date)}</td>
                                   <td>{row.Open.toFixed(2)}</td>
                                   <td>{row.High.toFixed(2)}</td>
                                   <td>{row.Low.toFixed(2)}</td>
                                   <td>{row.Close.toFixed(2)}</td>
-                                  <td>{row.Volume.toLocaleString("en-IN")}</td>
+                                  <td>{row.Volume.toLocaleString(snapLocale)}</td>
                                 </tr>
                               ))}
                             </tbody>
@@ -771,7 +795,9 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                         return it.data_found ? (
                           <span key={it.ticker} className="badge">
                             {it.ticker}: {it.record_count} bars
-                            {firstDt && lastDt ? ` (${firstDt} → ${lastDt})` : ""}
+                            {firstDt && lastDt
+                              ? ` (${formatStockDate(firstDt)} → ${formatStockDate(lastDt)})`
+                              : ""}
                           </span>
                         ) : (
                           <span key={it.ticker} className="badge badge-err">
@@ -822,15 +848,15 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                                   <td>
                                     <strong className="mono">{tr.Ticker}</strong>
                                   </td>
-                                  <td>{tr["Entry Date"]}</td>
+                                  <td>{formatStockDate(tr["Entry Date"])}</td>
                                   <td>{Number(tr["Entry Price"]).toFixed(2)}</td>
-                                  <td>{tr["Exit Date"]}</td>
+                                  <td>{formatStockDate(tr["Exit Date"])}</td>
                                   <td>{Number(tr["Exit Price"]).toFixed(2)}</td>
                                   <td>
                                     <span className="badge badge-ok">Active</span>
                                   </td>
                                   {!skipAlloc && (
-                                    <td>{Number(tr["Allocated ()"] ?? 0).toLocaleString("en-IN")}</td>
+                                    <td>{formatAmount(Number(tr["Allocated ()"] ?? 0), snapshotMarket)}</td>
                                   )}
                                   {!skipAlloc && (
                                     <td
@@ -842,10 +868,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                                         fontWeight: 600,
                                       }}
                                     >
-                                      {Number(tr["P&L ()"] ?? 0).toLocaleString("en-IN", {
-                                        minimumFractionDigits: 2,
-                                        maximumFractionDigits: 2,
-                                      })}
+                                      {formatAmount(Number(tr["P&L ()"] ?? 0), snapshotMarket)}
                                     </td>
                                   )}
                                   <td
@@ -909,21 +932,15 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                       <div className="st-metric">
                         <div className="st-metric-label">Starting Capital</div>
                         <div className="st-metric-value">
-                          {Number(summary?.["Starting Capital"] ?? 0).toLocaleString("en-IN", {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}
+                          {formatAmount(Number(summary?.["Starting Capital"] ?? 0), snapshotMarket)}
                         </div>
                       </div>
                       <div className="st-metric">
                         <div className="st-metric-label">Ending Portfolio Value</div>
                         <div className="st-metric-value">
-                          {Number(summary?.["Ending Portfolio Value"] ?? 0).toLocaleString(
-                            "en-IN",
-                            {
-                              minimumFractionDigits: 2,
-                              maximumFractionDigits: 2,
-                            }
+                          {formatAmount(
+                            Number(summary?.["Ending Portfolio Value"] ?? 0),
+                            snapshotMarket
                           )}
                         </div>
                       </div>
@@ -938,19 +955,16 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                                 : "var(--st-red)",
                           }}
                         >
-                          {Number(summary?.["Net Profit ()"] ?? 0).toLocaleString("en-IN", {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}
+                          {formatAmount(Number(summary?.["Net Profit ()"] ?? 0), snapshotMarket)}
                         </div>
                       </div>
                       <div className="st-metric">
                         <div className="st-metric-label">Unrealized P&amp;L</div>
                         <div className="st-metric-value">
-                          {Number(summary?.["Unrealized P&L ()"] ?? 0).toLocaleString("en-IN", {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}
+                          {formatAmount(
+                            Number(summary?.["Unrealized P&L ()"] ?? 0),
+                            snapshotMarket
+                          )}
                         </div>
                       </div>
                       <div className="st-metric">
@@ -985,10 +999,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                       <div className="st-metric">
                         <div className="st-metric-label">Current Idle Cash</div>
                         <div className="st-metric-value">
-                          {Number(summary?.["Idle Cash"] ?? 0).toLocaleString("en-IN", {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}
+                          {formatAmount(Number(summary?.["Idle Cash"] ?? 0), snapshotMarket)}
                         </div>
                       </div>
                       {bestTrade && (
@@ -1074,6 +1085,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                                     dataKey="Date"
                                     stroke={chartColors.axis}
                                     tick={{ fill: chartColors.axis, fontSize: 11 }}
+                                    tickFormatter={(val) => formatStockDate(String(val))}
                                     minTickGap={30}
                                   />
                                   <YAxis
@@ -1082,6 +1094,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                                     domain={["auto", "auto"]}
                                   />
                                   <Tooltip
+                                    labelFormatter={(label) => formatStockDate(String(label))}
                                     contentStyle={{
                                       background: chartColors.tooltipBg,
                                       border: `1px solid ${chartColors.tooltipBorder}`,
@@ -1192,9 +1205,9 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                             <td>
                               <strong className="mono">{tr.Ticker}</strong>
                             </td>
-                            <td>{tr["Entry Date"]}</td>
+                            <td>{formatStockDate(tr["Entry Date"])}</td>
                             <td>{Number(tr["Entry Price"]).toFixed(2)}</td>
-                            <td>{tr["Exit Date"]}</td>
+                            <td>{formatStockDate(tr["Exit Date"])}</td>
                             <td>{Number(tr["Exit Price"]).toFixed(2)}</td>
                             <td>{tr["Exit Reason"] || "-"}</td>
                             <td>
@@ -1202,10 +1215,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                             </td>
                             {!skipAlloc && (
                               <td>
-                                {Number(tr["Allocated ()"] ?? 0).toLocaleString("en-IN", {
-                                  minimumFractionDigits: 2,
-                                  maximumFractionDigits: 2,
-                                })}
+                                {formatAmount(Number(tr["Allocated ()"] ?? 0), snapshotMarket)}
                               </td>
                             )}
                             {!skipAlloc && (
@@ -1218,10 +1228,7 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                                   fontWeight: 600,
                                 }}
                               >
-                                {Number(tr["P&L ()"] ?? 0).toLocaleString("en-IN", {
-                                  minimumFractionDigits: 2,
-                                  maximumFractionDigits: 2,
-                                })}
+                                {formatAmount(Number(tr["P&L ()"] ?? 0), snapshotMarket)}
                               </td>
                             )}
                             <td

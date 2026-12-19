@@ -7,12 +7,14 @@ import pandas as pd
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_us_market_uses_empty_suffix_not_ns(monkeypatch):
+def test_us_market_uses_empty_suffix_not_ns(monkeypatch, tmp_path):
     import services.market_data_service.provider as provider
 
     assert provider._normalize_market("US") == ("US", "")
     assert provider._normalize_market("USA") == ("US", "")
     assert provider._normalize_market("US (NASDAQ/NYSE)") == ("US", "")
+    assert provider._normalize_market("NASDAQ") == ("US", "")
+    assert provider._normalize_market("NYSE") == ("US", "")
     assert provider._normalize_market("NSE") == ("NSE", ".NS")
     assert provider._normalize_market("BSE") == ("BSE", ".BO")
 
@@ -36,6 +38,7 @@ def test_us_market_uses_empty_suffix_not_ns(monkeypatch):
     def fail_nse(*args, **kwargs):
         raise AssertionError("NSE fetcher should not be called for market='US'")
 
+    monkeypatch.setattr(provider, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(provider, "_get_redis_client", lambda: None)
     monkeypatch.setattr(provider, "_fetch_from_yfinance", fake_yfinance)
     monkeypatch.setattr(provider, "_fetch_from_nse", fail_nse)
@@ -49,6 +52,68 @@ def test_us_market_uses_empty_suffix_not_ns(monkeypatch):
     assert not df.empty
     assert captured["ticker"] == "AAPL"
     assert captured["suffix"] == ""
+
+
+def test_us_disk_cache_stale_end_date_refetches(monkeypatch, tmp_path):
+    import services.market_data_service.provider as provider
+
+    stale_csv = tmp_path / "AAPL_US_1d.csv"
+    stale_csv.write_text(
+        "DATE,Open,High,Low,Close,Volume\n2025-01-02,240.0,242.0,239.0,241.5,1000000\n",
+        encoding="utf-8",
+    )
+
+    calls: list[tuple] = []
+
+    def fake_yfinance(ticker, from_date, to_date, suffix="", interval="1d", from_listing=False):
+        calls.append((ticker, from_date, to_date, suffix))
+        idx = [datetime.date(2026, 1, 2), datetime.date(2026, 6, 15)]
+        return pd.DataFrame(
+            {
+                "Open": [250.0, 260.0],
+                "High": [252.0, 262.0],
+                "Low": [249.0, 259.0],
+                "Close": [251.0, 261.0],
+                "Volume": [1200000, 1300000],
+            },
+            index=idx,
+        )
+
+    monkeypatch.setattr(provider, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(provider, "_get_redis_client", lambda: None)
+    monkeypatch.setattr(provider, "_fetch_from_yfinance", fake_yfinance)
+
+    df = provider.get_historical_data(
+        "AAPL",
+        start_date=datetime.date(2026, 1, 1),
+        end_date=datetime.date(2026, 6, 15),
+        market="US",
+    )
+    assert len(calls) == 1
+    assert len(df) == 2
+    assert df.index[0] == datetime.date(2026, 1, 2)
+
+
+def test_us_symbol_search_filters_nasdaq_and_nyse(monkeypatch):
+    import yfinance as yf
+    import services.market_data_service.provider as provider
+
+    provider._search_cache.clear()
+
+    class FakeSearch:
+        def __init__(self, query, **kwargs):
+            self.quotes = [
+                {"symbol": "AAPL", "shortname": "Apple Inc.", "exchange": "NMS", "quoteType": "EQUITY"},
+                {"symbol": "JPM", "shortname": "JPMorgan Chase & Co.", "exchange": "NYQ", "quoteType": "EQUITY"},
+                {"symbol": "APC.DE", "shortname": "Apple Inc.", "exchange": "GER", "quoteType": "EQUITY"},
+                {"symbol": "TCS.NS", "shortname": "TCS", "exchange": "NSI", "quoteType": "EQUITY"},
+            ]
+
+    monkeypatch.setattr(yf, "Search", FakeSearch)
+    res = provider.search_symbols("apple", market="US", limit=10)
+    assert [r["symbol"] for r in res] == ["AAPL", "JPM"]
+    assert res[0]["exchange"] == "NASDAQ"
+    assert res[1]["exchange"] == "NYSE"
 
 
 def test_caddyfile_and_dockerfile_stage3_contract():

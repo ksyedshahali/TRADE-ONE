@@ -9,6 +9,7 @@ import {
   RefreshIcon,
   TrashIcon,
 } from "./Icons";
+import { formatStockDate } from "../utils/format";
 
 interface LedgerViewProps {
   onLoadStrategy: (strategy: SavedStrategy) => void;
@@ -184,9 +185,9 @@ export const LedgerView: React.FC<LedgerViewProps> = ({ onLoadStrategy, refreshS
                     <td>
                       <strong className="mono">{tr.Ticker}</strong>
                     </td>
-                    <td>{tr["Entry Date"] || "-"}</td>
+                    <td>{formatStockDate(tr["Entry Date"])}</td>
                     <td>{tr["Entry Price"] !== null ? tr["Entry Price"].toFixed(2) : "-"}</td>
-                    <td>{tr["Exit Date"] || "-"}</td>
+                    <td>{formatStockDate(tr["Exit Date"])}</td>
                     <td>{tr["Exit Price"] !== null ? tr["Exit Price"].toFixed(2) : "-"}</td>
                     <td
                       style={{

@@ -77,6 +77,12 @@ async function request<T>(path: string, init: RequestInit = {}, auth = true): Pr
 
 export type MarketCode = "NSE" | "BSE" | "US";
 export type TimeframeCode = "5m" | "15m" | "30m" | "1h" | "1d" | "1wk" | "1mo";
+
+export interface MarketSearchItem {
+  symbol: string;
+  name: string;
+  exchange: string;
+}
 export type AllocationStrategy =
   | "Skip Capital Allocation"
   | "Fixed Limit Per Stock"
@@ -473,6 +479,13 @@ export const api = {
 
   getTrades() {
     return request<TradeRow[]>("/api/trades");
+  },
+
+  searchMarketTickers(q: string, market: MarketCode = "US", limit = 12) {
+    const params = new URLSearchParams({ q, market, limit: String(limit) });
+    return request<{ query: string; market: string; results: MarketSearchItem[] }>(
+      `/api/market/search?${params.toString()}`
+    );
   },
 
   analyzeStock(ticker: string, force_refresh = false) {

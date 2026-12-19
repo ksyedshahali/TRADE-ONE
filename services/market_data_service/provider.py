@@ -34,6 +34,29 @@ MARKET_SUFFIXES = {
     "US": "",
     "USA": "",
     "US (NASDAQ/NYSE)": "",
+    "US (NASDAQ)": "",
+    "US (NYSE)": "",
+    "NASDAQ": "",
+    "NYSE": "",
+}
+
+
+_SEARCH_CACHE_TTL_SECONDS = 900
+_search_cache: dict[tuple[str, str], tuple[float, list[dict[str, str]]]] = {}
+
+_US_EXCHANGE_CODES = {
+    "NMS": "NASDAQ",
+    "NGM": "NASDAQ",
+    "NCM": "NASDAQ",
+    "NAS": "NASDAQ",
+    "NASDAQ": "NASDAQ",
+    "NYQ": "NYSE",
+    "NYS": "NYSE",
+    "NYSE": "NYSE",
+    "ASE": "NYSE American",
+    "AMEX": "NYSE American",
+    "PCX": "NYSE Arca",
+    "BTS": "Cboe BZX",
 }
 
 
@@ -103,16 +126,20 @@ def _fetch_from_yfinance(
     interval: str = "1d",
     from_listing: bool = False,
 ) -> pd.DataFrame:
-    """Fetch OHLCV data from Yahoo Finance across NSE/BSE and 5m..1mo intervals."""
+    """Fetch OHLCV data from Yahoo Finance across NSE/BSE/US and 5m..1mo intervals."""
     import yfinance as yf
 
-    yf_symbol = ticker if "." in ticker else f"{ticker}{suffix}"
+    if suffix == "" and "." in ticker:
+        yf_symbol = ticker.replace(".", "-")
+    else:
+        yf_symbol = ticker if "." in ticker else f"{ticker}{suffix}"
     is_intraday = interval in INTRADAY_INTERVALS
 
     kwargs: dict = {
         "interval": interval,
         "progress": False,
         "auto_adjust": False,
+        "threads": False,
     }
 
     if from_listing and not is_intraday:
@@ -139,6 +166,9 @@ def _fetch_from_yfinance(
 
     df_raw = yf.download(yf_symbol, **kwargs)
     if df_raw is None or df_raw.empty:
+        hist_kwargs = {k: v for k, v in kwargs.items() if k not in {"progress", "threads"}}
+        df_raw = yf.Ticker(yf_symbol).history(**hist_kwargs)
+    if df_raw is None or df_raw.empty:
         return pd.DataFrame()
 
     if isinstance(df_raw.columns, pd.MultiIndex):
@@ -147,8 +177,9 @@ def _fetch_from_yfinance(
     df = df_raw[["Open", "High", "Low", "Close", "Volume"]].copy()
     idx = pd.to_datetime(df.index)
     if is_intraday:
+        target_tz = "America/New_York" if suffix == "" else "Asia/Kolkata"
         if idx.tz is not None:
-            idx = idx.tz_convert("Asia/Kolkata").tz_localize(None)
+            idx = idx.tz_convert(target_tz).tz_localize(None)
         df.index = idx
     else:
         df.index = idx.date
@@ -156,6 +187,87 @@ def _fetch_from_yfinance(
     df.index.name = "DATE"
     df = df.sort_index(ascending=True)
     return df[df["Volume"] > 0].dropna()
+
+
+def search_symbols(query: str, market: str = "US", limit: int = 12) -> list[dict[str, str]]:
+    """Search Yahoo Finance for ticker symbols and company names within the requested market."""
+    q = (query or "").strip()
+    if len(q) < 2:
+        return []
+    market_code, _ = _normalize_market(market)
+    cache_key = (market_code, q.upper())
+    now = time.time()
+    cached = _search_cache.get(cache_key)
+    if cached and (now - cached[0]) < _SEARCH_CACHE_TTL_SECONDS:
+        return cached[1][:limit]
+
+    try:
+        import yfinance as yf
+
+        srch = yf.Search(
+            q,
+            max_results=max(limit * 2, 20),
+            news_count=0,
+            lists_count=0,
+            include_cb=False,
+            enable_fuzzy_query=True,
+            raise_errors=False,
+        )
+        quotes = getattr(srch, "quotes", None) or []
+    except Exception as exc:
+        logger.warning(f"Symbol search failed for query={q!r} market={market_code}: {exc}")
+        return []
+
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in quotes:
+        if not isinstance(item, dict):
+            continue
+        quote_type = str(item.get("quoteType") or "").upper()
+        if quote_type and quote_type not in {"EQUITY", "ETF"}:
+            continue
+
+        raw_sym = str(item.get("symbol") or "").strip().upper()
+        if not raw_sym:
+            continue
+
+        raw_exch = str(item.get("exchange") or "").strip().upper()
+        exch_disp = str(item.get("exchDisp") or "").strip()
+        exch_disp_upper = exch_disp.upper()
+
+        if market_code == "US":
+            if "." in raw_sym:
+                continue
+            mapped_exch = _US_EXCHANGE_CODES.get(raw_exch)
+            if not mapped_exch:
+                if "NASDAQ" in exch_disp_upper:
+                    mapped_exch = "NASDAQ"
+                elif "NYSE" in exch_disp_upper:
+                    mapped_exch = exch_disp or "NYSE"
+                else:
+                    continue
+            clean_sym = raw_sym
+        elif market_code == "NSE":
+            if not raw_sym.endswith(".NS"):
+                continue
+            clean_sym = raw_sym[:-3]
+            mapped_exch = "NSE"
+        else:
+            if not raw_sym.endswith(".BO"):
+                continue
+            clean_sym = raw_sym[:-3]
+            mapped_exch = "BSE"
+
+        if clean_sym in seen:
+            continue
+        seen.add(clean_sym)
+        name = str(item.get("shortname") or item.get("longname") or clean_sym).strip()
+        results.append({"symbol": clean_sym, "name": name, "exchange": mapped_exch})
+        if len(results) >= limit:
+            break
+
+    _search_cache[cache_key] = (now, results)
+    return results
 
 
 def _is_weekend_only_range(start_d: datetime.date, end_d: datetime.date) -> bool:
@@ -214,6 +326,7 @@ def get_historical_data(
         )
         disk_cache_path = os.path.join(DATA_DIR, disk_cache_name)
         df_disk = pd.DataFrame()
+        effective_end = min(end_date, datetime.date.today())
         if not is_intraday and os.path.exists(disk_cache_path):
             try:
                 df_disk = pd.read_csv(disk_cache_path, index_col="DATE", parse_dates=True)
@@ -226,7 +339,16 @@ def get_historical_data(
                         and start_date < df_disk.index[0]
                     )
                     cache_fresh = (time.time() - os.path.getmtime(disk_cache_path)) < settings.MARKET_CACHE_TTL_SECONDS
-                    if not needs_earlier and (last_date >= end_date or cache_fresh):
+                    covers_end = (
+                        last_date >= effective_end
+                        or _is_weekend_only_range(last_date + datetime.timedelta(days=1), effective_end)
+                        or (
+                            cache_fresh
+                            and last_date >= effective_end - datetime.timedelta(days=4)
+                            and (start_date is None or last_date >= start_date)
+                        )
+                    )
+                    if not needs_earlier and covers_end:
                         _write_redis(redis_client, redis_key, df_disk)
                         MARKET_CACHE_REQUESTS_TOTAL.labels(result="hit", tier="disk").inc()
                         return _slice_range(df_disk, None if from_listing else start_date, end_date, False)
@@ -246,12 +368,18 @@ def get_historical_data(
             MARKET_CACHE_REQUESTS_TOTAL.labels(result="miss", tier="upstream").inc()
             if not df.empty:
                 if not is_intraday:
+                    df_to_save = df
+                    if not df_disk.empty and not from_listing:
+                        df_to_save = pd.concat([df_disk, df])
+                        df_to_save = df_to_save[~df_to_save.index.duplicated(keep="last")].sort_index(ascending=True)
                     try:
-                        df_save = df.copy()
+                        df_save = df_to_save.copy()
                         df_save.index.name = "DATE"
                         df_save.to_csv(disk_cache_path)
                     except Exception as disk_exc:
                         logger.warning(f"Disk cache write failed for {canonical_ticker}: {disk_exc}")
+                    _write_redis(redis_client, redis_key, df_to_save)
+                    return _slice_range(df_to_save, None if from_listing else start_date, end_date, False)
                 _write_redis(redis_client, redis_key, df)
                 return _slice_range(df, None if from_listing else start_date, end_date, is_intraday)
         except Exception as exc:

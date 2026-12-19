@@ -1,11 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { MarketCode } from "../api";
+import { MarketCode, api } from "../api";
 import { NSE_TICKER_CATALOG } from "../catalog/nseTickers";
+import { US_TICKER_CATALOG } from "../catalog/usTickers";
 import { SearchIcon, XIcon } from "./Icons";
 
 const NSE_CATALOG_SET = new Set<string>(NSE_TICKER_CATALOG);
 const DISALLOWED_TICKER_CHARS_RE = /[^A-Za-z0-9&.-]/g;
+const DISALLOWED_US_SEARCH_CHARS_RE = /[^A-Za-z0-9&.\- ]/g;
 const CUSTOM_TICKER_RE = /^[A-Z0-9][A-Z0-9&.-]{0,24}$/;
+
+interface CatalogOption {
+  symbol: string;
+  name?: string;
+  exchange: string;
+}
 
 interface TickerMultiSelectProps {
   id?: string;
@@ -30,6 +38,8 @@ export const TickerMultiSelect: React.FC<TickerMultiSelectProps> = ({
   const [open, setOpen] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [remoteResults, setRemoteResults] = useState<CatalogOption[]>([]);
+  const [searchingRemote, setSearchingRemote] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -44,30 +54,119 @@ export const TickerMultiSelect: React.FC<TickerMultiSelectProps> = ({
     return () => document.removeEventListener("mousedown", handleOutside);
   }, []);
 
-  const selectedSet = useMemo(() => new Set(value), [value]);
+  useEffect(() => {
+    setRemoteResults([]);
+    setSearchingRemote(false);
+  }, [market]);
 
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (market !== "US" || !open || trimmed.length < 2) {
+      setRemoteResults([]);
+      setSearchingRemote(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSearchingRemote(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .searchMarketTickers(trimmed, "US", 12)
+        .then((res) => {
+          if (cancelled) return;
+          setRemoteResults(
+            (res.results || []).map((item) => ({
+              symbol: item.symbol,
+              name: item.name,
+              exchange: item.exchange || "US",
+            }))
+          );
+        })
+        .catch(() => {
+          if (!cancelled) setRemoteResults([]);
+        })
+        .finally(() => {
+          if (!cancelled) setSearchingRemote(false);
+        });
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [market, open, query]);
+
+  const selectedSet = useMemo(() => new Set(value), [value]);
   const allowCustomMarketTicker = market === "US" || market === "BSE";
 
-  const filteredCatalog = useMemo(() => {
+  const filteredCatalog = useMemo<CatalogOption[]>(() => {
     const q = query.trim().toUpperCase();
     if (market === "US") {
-      return [];
+      const exact: CatalogOption[] = [];
+      const symStarts: CatalogOption[] = [];
+      const nameWordStarts: CatalogOption[] = [];
+      const contains: CatalogOption[] = [];
+      const seen = new Set<string>();
+
+      const pushUsMatch = (entry: CatalogOption) => {
+        if (selectedSet.has(entry.symbol) || seen.has(entry.symbol)) return;
+        seen.add(entry.symbol);
+        if (!q) {
+          symStarts.push(entry);
+          return;
+        }
+        const symUpper = entry.symbol.toUpperCase();
+        const nameUpper = (entry.name || "").toUpperCase();
+        const exchUpper = entry.exchange.toUpperCase();
+        if (symUpper === q) {
+          exact.push(entry);
+        } else if (symUpper.startsWith(q)) {
+          symStarts.push(entry);
+        } else if (
+          nameUpper.startsWith(q) ||
+          nameUpper.split(/[\s().-]+/).some((word) => word.startsWith(q))
+        ) {
+          nameWordStarts.push(entry);
+        } else if (symUpper.includes(q) || nameUpper.includes(q) || exchUpper.includes(q)) {
+          contains.push(entry);
+        }
+      };
+
+      for (const entry of US_TICKER_CATALOG) {
+        pushUsMatch(entry);
+      }
+      for (const entry of remoteResults) {
+        if (selectedSet.has(entry.symbol) || seen.has(entry.symbol)) continue;
+        seen.add(entry.symbol);
+        const symUpper = entry.symbol.toUpperCase();
+        if (symUpper === q) {
+          exact.push(entry);
+        } else if (symUpper.startsWith(q)) {
+          symStarts.push(entry);
+        } else {
+          contains.push(entry);
+        }
+      }
+
+      return [...exact, ...symStarts, ...nameWordStarts, ...contains].slice(0, 40);
     }
-    const starts: string[] = [];
-    const contains: string[] = [];
+
+    const badge = market === "BSE" ? "BSE" : "NSE";
+    const starts: CatalogOption[] = [];
+    const contains: CatalogOption[] = [];
     for (const sym of NSE_TICKER_CATALOG) {
       if (selectedSet.has(sym)) continue;
       if (!q) {
-        starts.push(sym);
+        starts.push({ symbol: sym, exchange: badge });
         if (starts.length >= 60) break;
       } else if (sym.startsWith(q)) {
-        starts.push(sym);
+        starts.push({ symbol: sym, exchange: badge });
       } else if (sym.includes(q)) {
-        contains.push(sym);
+        contains.push({ symbol: sym, exchange: badge });
       }
     }
     return [...starts, ...contains].slice(0, 60);
-  }, [market, query, selectedSet]);
+  }, [market, query, remoteResults, selectedSet]);
 
   const cleanQuery = query.trim().toUpperCase();
 
@@ -118,7 +217,8 @@ export const TickerMultiSelect: React.FC<TickerMultiSelectProps> = ({
   }
 
   function handleQueryChange(raw: string) {
-    const sanitized = raw.replace(DISALLOWED_TICKER_CHARS_RE, "");
+    const regex = market === "US" ? DISALLOWED_US_SEARCH_CHARS_RE : DISALLOWED_TICKER_CHARS_RE;
+    const sanitized = raw.replace(regex, "");
     if (sanitized !== raw) {
       setNoticeMsg("Only letters, numbers, &, and - are allowed in ticker search.");
     } else {
@@ -152,9 +252,11 @@ export const TickerMultiSelect: React.FC<TickerMultiSelectProps> = ({
     if (e.key === "Enter") {
       e.preventDefault();
       if (open && filteredCatalog.length > 0 && filteredCatalog[activeIdx]) {
-        addSymbols(filteredCatalog[activeIdx]);
+        addSymbols(filteredCatalog[activeIdx].symbol);
       } else if (cleanQuery) {
-        if (isValidSymbol(cleanQuery)) {
+        if (cleanQuery.includes(" ")) {
+          setNoticeMsg("Select a matching stock from the list or enter a ticker symbol (e.g. AAPL).");
+        } else if (isValidSymbol(cleanQuery)) {
           addSymbols(cleanQuery);
         } else {
           setNoticeMsg(
@@ -172,7 +274,13 @@ export const TickerMultiSelect: React.FC<TickerMultiSelectProps> = ({
     }
   }
 
-  const badgeLabel = market === "BSE" ? "BSE" : "NSE";
+  const canOfferDirectAdd =
+    allowCustomMarketTicker &&
+    Boolean(cleanQuery) &&
+    !cleanQuery.includes(" ") &&
+    isValidSymbol(cleanQuery) &&
+    !selectedSet.has(cleanQuery) &&
+    !filteredCatalog.some((item) => item.symbol === cleanQuery);
 
   return (
     <div className="field ticker-picker" ref={rootRef}>
@@ -184,9 +292,7 @@ export const TickerMultiSelect: React.FC<TickerMultiSelectProps> = ({
           setOpen(true);
         }}
       >
-        {value.length === 0 && (
-          <SearchIcon size={14} className="muted" />
-        )}
+        {value.length === 0 && <SearchIcon size={14} className="muted" />}
         {value.map((sym) => (
           <span key={sym} className="ticker-chip">
             {sym}
@@ -212,7 +318,10 @@ export const TickerMultiSelect: React.FC<TickerMultiSelectProps> = ({
           onChange={(e) => handleQueryChange(e.target.value)}
           onPaste={(e) => {
             const text = e.clipboardData.getData("text");
-            if (text.includes(",") || text.includes("\n") || text.includes(" ")) {
+            if (text.includes(",") || text.includes("\n")) {
+              e.preventDefault();
+              addSymbols(text);
+            } else if (text.includes(" ") && market !== "US") {
               e.preventDefault();
               addSymbols(text);
             }
@@ -223,30 +332,49 @@ export const TickerMultiSelect: React.FC<TickerMultiSelectProps> = ({
 
       {open && (
         <div className="ticker-dropdown" role="listbox">
-          {filteredCatalog.length > 0 ? (
-            filteredCatalog.map((sym, idx) => (
-              <button
-                key={sym}
-                type="button"
-                role="option"
-                aria-selected={idx === activeIdx}
-                className={`ticker-option ${idx === activeIdx ? "active" : ""}`}
-                onMouseEnter={() => setActiveIdx(idx)}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  addSymbols(sym);
+          {filteredCatalog.map((item, idx) => (
+            <button
+              key={`${item.symbol}-${item.exchange}`}
+              type="button"
+              role="option"
+              aria-selected={idx === activeIdx}
+              className={`ticker-option ${idx === activeIdx ? "active" : ""}`}
+              onMouseEnter={() => setActiveIdx(idx)}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                addSymbols(item.symbol);
+              }}
+            >
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "baseline",
+                  gap: 6,
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
                 }}
               >
-                <span>{sym}</span>
-                <span style={{ fontSize: "0.72rem", opacity: 0.7 }}>{badgeLabel}</span>
-              </button>
-            ))
-          ) : allowCustomMarketTicker && cleanQuery && isValidSymbol(cleanQuery) && !selectedSet.has(cleanQuery) ? (
+                <strong className="mono">{item.symbol}</strong>
+                {item.name && (
+                  <span style={{ fontSize: "0.75rem", opacity: 0.78, overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {item.name}
+                  </span>
+                )}
+              </span>
+              <span style={{ fontSize: "0.72rem", opacity: 0.75, flexShrink: 0, marginLeft: 8 }}>
+                {item.exchange}
+              </span>
+            </button>
+          ))}
+
+          {canOfferDirectAdd && (
             <button
               type="button"
               role="option"
-              aria-selected={true}
-              className="ticker-option active"
+              aria-selected={filteredCatalog.length === 0}
+              className={`ticker-option ${filteredCatalog.length === 0 ? "active" : ""}`}
               onMouseDown={(e) => {
                 e.preventDefault();
                 addSymbols(cleanQuery);
@@ -255,10 +383,16 @@ export const TickerMultiSelect: React.FC<TickerMultiSelectProps> = ({
               <span>Add {cleanQuery}</span>
               <span style={{ fontSize: "0.72rem", opacity: 0.85 }}>{market}</span>
             </button>
-          ) : (
+          )}
+
+          {filteredCatalog.length === 0 && !canOfferDirectAdd && (
             <div className="ticker-empty">
-              {allowCustomMarketTicker
-                ? `Type a ${market} ticker symbol and press Enter.`
+              {searchingRemote
+                ? "Searching NASDAQ & NYSE..."
+                : allowCustomMarketTicker
+                ? market === "US"
+                  ? "Search by US symbol or company name (e.g. AAPL, Apple, NVDA)."
+                  : `Type a ${market} ticker symbol and press Enter.`
                 : `No matching NSE Mainboard tickers${cleanQuery ? ` for "${cleanQuery}"` : ""}.`}
             </div>
           )}
@@ -273,7 +407,7 @@ export const TickerMultiSelect: React.FC<TickerMultiSelectProps> = ({
 
       {market === "US" && (
         <div className="st-caption">
-          Enter US symbols directly (e.g. AAPL, NVDA, MSFT) and press Enter.
+          Search US stocks by symbol or company name (e.g. AAPL, Apple, NVDA, JPM) across NASDAQ &amp; NYSE.
         </div>
       )}
 
