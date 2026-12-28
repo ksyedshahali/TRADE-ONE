@@ -478,3 +478,4 @@ async def proxy_trades_root(request: Request, current_user: TokenUser = Depends(
 async def proxy_ai_assistant(path: str, request: Request, current_user: TokenUser = Depends(get_current_user)):
     return await _proxy(request, settings.AI_ASSISTANT_URL, f"/{path}")
 
+# Verify keyless SSM single-service rebuild
