@@ -28,7 +28,7 @@ def _get_health_check_token() -> str:
             return val
         except Exception:
             return ""
-    _CACHED_HEALTH_TOKEN = _get_health_check_token()
+    _CACHED_HEALTH_TOKEN = os.getenv("HEALTH_CHECK_TOKEN", "")
     return _CACHED_HEALTH_TOKEN
 
 
