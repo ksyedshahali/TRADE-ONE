@@ -3,6 +3,10 @@ set -euo pipefail
 
 cd /opt/tradeone
 
+git() {
+  command git -c safe.directory=/opt/tradeone "$@"
+}
+
 PREV_SHA="$(git rev-parse HEAD)"
 git fetch origin +refs/heads/main:refs/remotes/origin/main
 NEW_SHA="$(git rev-parse origin/main)"

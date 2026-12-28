@@ -205,3 +205,55 @@ jobs:
           git commit -m "chore(gitops): bump prod image tags to ${IMAGE_TAG::7} [skip ci]"
           git pull --rebase origin main
           git push origin main
+
+  deploy-lightsail:
+    name: Deploy to Lightsail via SSM
+    needs: [validate, frontend-build, trivy-fs]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::338115406494:role/github-tradeone-ssm-deploy
+          aws-region: us-east-2
+
+      - name: Deploy on Ubuntu-1 via SSM
+        env:
+          NODE_ID: ${{ secrets.LIGHTSAIL_SSM_NODE_ID }}
+        run: |
+          CMD_ID=$(aws ssm send-command \
+            --region us-east-2 \
+            --instance-ids "$NODE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters '{"commands":["set -e","cd /opt/tradeone","git -c safe.directory=/opt/tradeone fetch origin +refs/heads/main:refs/remotes/origin/main","git -c safe.directory=/opt/tradeone show origin/main:scripts/ssm-deploy.sh > /tmp/ssm-deploy.sh","rc=0; bash /tmp/ssm-deploy.sh || rc=$?; rm -f /tmp/ssm-deploy.sh; exit $rc"]}' \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $CMD_ID"
+          STATUS="Pending"
+          for i in $(seq 1 60); do
+            sleep 10
+            STATUS=$(aws ssm get-command-invocation \
+              --region us-east-2 \
+              --command-id "$CMD_ID" \
+              --instance-id "$NODE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+            echo "Attempt $i: $STATUS"
+            if [[ "$STATUS" != "Pending" && "$STATUS" != "InProgress" && "$STATUS" != "Delayed" ]]; then
+              break
+            fi
+          done
+
+          aws ssm get-command-invocation \
+            --region us-east-2 \
+            --command-id "$CMD_ID" \
+            --instance-id "$NODE_ID" \
+            --query "[StandardOutputContent,StandardErrorContent]" \
+            --output text
+
+          test "$STATUS" = "Success"
