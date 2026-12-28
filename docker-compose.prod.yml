@@ -237,7 +237,7 @@ services:
       - tradeone-net
 
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.2
     container_name: tradeone-cloudflared
     restart: unless-stopped
     mem_limit: 128m
