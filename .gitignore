@@ -2,6 +2,10 @@
 .env
 .env.*
 !.env.example
+*.pem
+
+# Local Helper Scripts
+Resume-TradeOne.ps1
 
 # Python
 __pycache__/
