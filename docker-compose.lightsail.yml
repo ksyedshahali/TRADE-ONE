@@ -1,0 +1,40 @@
+services:
+  auth-service:
+    build:
+      context: .
+      dockerfile: services/auth_service/Dockerfile
+
+  broker-service:
+    build:
+      context: .
+      dockerfile: services/broker_service/Dockerfile
+
+  ledger-service:
+    build:
+      context: .
+      dockerfile: services/ledger_service/Dockerfile
+
+  market-data-service:
+    build:
+      context: .
+      dockerfile: services/market_data_service/Dockerfile
+
+  engine-service:
+    build:
+      context: .
+      dockerfile: services/engine_service/Dockerfile
+
+  ai-assistant:
+    build:
+      context: .
+      dockerfile: services/ai_assistant/Dockerfile
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend-react/Dockerfile
