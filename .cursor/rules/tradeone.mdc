@@ -1,0 +1,15 @@
+---
+description: Core Trade One v5 architecture, exact verification checks, and security boundaries
+alwaysApply: true
+---
+
+# Trade One v5 Project Rules
+
+- **Architecture:** Active UI is `frontend-react/` (TypeScript + Vite + Caddy on port `80` behind `cloudflared` in prod); never edit legacy `frontend/`. Backend is `gateway/` (`8000`) fronting `services/{auth,market_data,engine,broker,ledger}_service` and `services/ai_assistant` (`8001`–`8006`).
+- **Rule & API Sync:** Mirror new trading rule keywords/indicators in both `frontend-react/src/components/RuleBuilderField.tsx` and `shared/rule_parser.py`. Preserve `gateway/main.py` path rewriting (`/api/auth/*` and `/api/ai/*` strip prefix; `/market`, `/engine`, `/broker`, `/strategies`, `/trades` keep theirs).
+- **DB & Broker Safety:** Pair `shared/models.py` edits with `alembic/versions/` migrations; set `DATABASE_URL` before importing `shared.config` or `shared.database`; keep `ai_analysis_cache` in `AI_CACHE_DB`. Never write `TradeLog` without a `PAPER-...` or Kite `order_id`; lock `LIVE` without user Kite keys + daily `request_token`. Set `ENABLE_AUTO_TRADE_SCHEDULER=false` in tests/scripts and never import `services/broker_service/kite_client.py` outside `broker_service`.
+- **Hard Boundaries:** Never commit `.env`, `*.pem`, `HEALTH_CHECK_TOKEN`, or `Resume-TradeOne.ps1`. Never expose `/api/health/deep` without `X-Health-Token`. Never add `VITE_*` secrets or direct backend browser calls in `frontend-react/`.
+- **Exact Verification Checks:**
+  - `python3 -m compileall -q .`
+  - `pytest -q`
+  - `cd frontend-react && npx tsc --noEmit && npm run build`
