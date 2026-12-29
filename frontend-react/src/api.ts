@@ -99,6 +99,14 @@ export interface UserProfile {
   KiteConnected: boolean;
 }
 
+export interface AdminUserRow {
+  UserID: number;
+  Username: string;
+  Email: string | null;
+  Role: string;
+  KiteConnected: boolean;
+}
+
 export interface BacktestOhlcvPoint {
   Date: string;
   Open: number;
@@ -507,5 +515,13 @@ export const api = {
         body: JSON.stringify({ ticker, question, history }),
       }
     );
+  },
+
+  getUsers() {
+    return request<AdminUserRow[]>("/api/users");
+  },
+
+  deleteUser(userId: number) {
+    return request<{ message: string }>(`/api/users/${userId}`, { method: "DELETE" });
   },
 };

@@ -9,6 +9,7 @@ import {
   isBrokerTokenExpiredMessage,
   setUnauthorizedHandler,
 } from "./api";
+import { AdminUsersView } from "./components/AdminUsersView";
 import { AiAnalystDock } from "./components/AiAnalystDock";
 import { AuthView } from "./components/AuthView";
 import {
@@ -131,6 +132,9 @@ export const App: React.FC = () => {
       try {
         const profile = await api.getMe();
         setUser(profile);
+        if (profile.Role.toLowerCase() === "admin") {
+          setActiveTab("admin");
+        }
         await processPendingRequestToken();
         await refreshBrokerBanner();
       } catch {
@@ -148,7 +152,7 @@ export const App: React.FC = () => {
     setUser(profile);
     setBtState(createInitialBacktesterState());
     setLastSnapshot(null);
-    setActiveTab("backtester");
+    setActiveTab(profile.Role.toLowerCase() === "admin" ? "admin" : "backtester");
     await processPendingRequestToken();
     await refreshBrokerBanner();
   }
@@ -224,6 +228,7 @@ export const App: React.FC = () => {
     );
   }
 
+  const isAdmin = user.Role.toLowerCase() === "admin";
   const hasSidebar = activeTab === "backtester" || activeTab === "broker";
 
   const topHeaderNode = (
@@ -275,19 +280,22 @@ export const App: React.FC = () => {
         />
       )}
 
-      {activeTab === "ledger" && (
+      {(activeTab === "ledger" || activeTab === "admin") && (
         <div className="app-shell">
           <main className="app-main">
             {topHeaderNode}
-            <LedgerView
-              onLoadStrategy={handleLoadStrategy}
-              refreshSignal={ledgerRefreshSignal}
-            />
+            {activeTab === "ledger" && (
+              <LedgerView
+                onLoadStrategy={handleLoadStrategy}
+                refreshSignal={ledgerRefreshSignal}
+              />
+            )}
+            {activeTab === "admin" && isAdmin && <AdminUsersView currentUser={user} />}
           </main>
         </div>
       )}
 
-      <AiAnalystDock isOpen={aiDockOpen} onToggle={setAiDockOpen} />
+      {activeTab !== "admin" && <AiAnalystDock isOpen={aiDockOpen} onToggle={setAiDockOpen} />}
     </>
   );
 };

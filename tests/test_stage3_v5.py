@@ -167,3 +167,21 @@ def test_ci_workflow_points_frontend_to_react_and_ignores_infra():
     assert "npx tsc --noEmit" in ci_text
     assert "npm run build" in ci_text
     assert "dockerfile: frontend-react/Dockerfile" in ci_text
+
+
+def test_admin_users_tab_restored_without_aiops():
+    src_dir = REPO_ROOT / "frontend-react" / "src"
+    api_text = (src_dir / "api.ts").read_text(encoding="utf-8")
+    app_text = (src_dir / "App.tsx").read_text(encoding="utf-8")
+    topbar_text = (src_dir / "components" / "WorkspaceTopBar.tsx").read_text(encoding="utf-8")
+    admin_view_text = (src_dir / "components" / "AdminUsersView.tsx").read_text(encoding="utf-8")
+
+    assert '"/api/users"' in api_text
+    assert "`/api/users/${userId}`" in api_text
+    assert "aiops" not in api_text.lower()
+    assert not (src_dir / "components" / "AdminAIOpsView.tsx").exists()
+    assert "AdminUsersView" in app_text
+    assert 'activeTab === "admin"' in app_text
+    assert "isAdmin" in topbar_text
+    assert "Delete User" in admin_view_text
+

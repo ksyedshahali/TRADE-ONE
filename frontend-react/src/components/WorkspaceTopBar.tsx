@@ -9,12 +9,13 @@ import {
   LogOutIcon,
   MailIcon,
   PanelLeftOpenIcon,
+  ShieldIcon,
   UserIcon,
   WalletIcon,
   ZapIcon,
 } from "./Icons";
 
-export type TabId = "backtester" | "broker" | "ledger";
+export type TabId = "backtester" | "broker" | "ledger" | "admin";
 
 interface WorkspaceTopBarProps {
   user: UserProfile;
@@ -129,6 +130,16 @@ export const WorkspaceTopBar: React.FC<WorkspaceTopBarProps> = ({
                 <BookOpenIcon size={15} />
                 <span>Ledger &amp; Saved Strategies</span>
               </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  className={`app-nav-btn ${activeTab === "admin" ? "active" : ""}`}
+                  onClick={() => onSelectTab("admin")}
+                >
+                  <ShieldIcon size={15} />
+                  <span>Admin</span>
+                </button>
+              )}
             </nav>
 
             <ThemeToggle />
@@ -141,14 +152,14 @@ export const WorkspaceTopBar: React.FC<WorkspaceTopBarProps> = ({
         </header>
       </div>
 
-      {brokerBanner.expiredWarning && (
+      {activeTab !== "admin" && brokerBanner.expiredWarning && (
         <div className="st-alert st-alert-warn">
           <AlertTriangleIcon className="st-alert-icon" />
           <div className="st-alert-content">{brokerBanner.expiredWarning}</div>
         </div>
       )}
 
-      {brokerBanner.connected && brokerBanner.funds && (
+      {activeTab !== "admin" && brokerBanner.connected && brokerBanner.funds && (
         <div className="broker-funds-ribbon">
           <div className="broker-funds-item">
             <WalletIcon size={15} />
