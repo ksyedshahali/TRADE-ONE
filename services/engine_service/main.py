@@ -5,11 +5,12 @@ from typing import Optional
 import httpx
 import pandas as pd
 from fastapi import FastAPI, HTTPException
-from prometheus_client import Counter
+from prometheus_client import Counter, Gauge
 
 from shared.config import get_settings
 from shared.observability import attach_observability, setup_logging
 from services.engine_service.backtester import run_backtest
+from services.engine_service.concurrency import BacktestConcurrencySemaphore
 from services.engine_service.custom_strategy import (
     apply_portfolio_allocation,
     evaluate_custom_strategy_state,
@@ -37,6 +38,16 @@ BACKTESTS_TOTAL = Counter(
     "Total backtests executed by strategy and market",
     ["strategy", "market"],
 )
+BACKTESTS_IN_FLIGHT = Gauge(
+    "tradeone_backtests_in_flight",
+    "Number of backtest requests currently executing",
+)
+BACKTESTS_REJECTED_TOTAL = Counter(
+    "tradeone_backtests_rejected_total",
+    "Total backtest requests rejected due to concurrency limit",
+)
+
+backtest_semaphore = BacktestConcurrencySemaphore.from_env()
 
 INTRADAY_INTERVALS = {"5m", "15m", "30m", "1h"}
 
@@ -237,34 +248,51 @@ async def execute_backtest(req: BacktestRequest):
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-    async with httpx.AsyncClient() as client:
-        tasks = [_process_backtest_ticker(client, t, req) for t in req.tickers]
-        items = await asyncio.gather(*tasks)
+    token = await backtest_semaphore.acquire()
+    if token is None:
+        BACKTESTS_REJECTED_TOTAL.inc()
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Backtest engine is at capacity (max {backtest_semaphore.max_concurrency} "
+                "concurrent runs). Please retry in a few seconds."
+            ),
+            headers={"Retry-After": "5"},
+        )
 
-    successful = sum(1 for item in items if item["data_found"])
+    BACKTESTS_IN_FLIGHT.inc()
+    try:
+        async with httpx.AsyncClient() as client:
+            tasks = [_process_backtest_ticker(client, t, req) for t in req.tickers]
+            items = await asyncio.gather(*tasks)
 
-    all_trades: list[dict] = []
-    if not req.data_only:
-        for item in items:
-            if item["data_found"] and item.get("results") and item["results"].get("trades"):
-                all_trades.extend(item["results"]["trades"])
+        successful = sum(1 for item in items if item["data_found"])
 
-    allocated_trades, portfolio_summary = apply_portfolio_allocation(
-        all_trades=all_trades,
-        allocation_strategy=req.allocation_strategy,
-        total_capital=req.total_capital,
-        fixed_limit=req.fixed_limit,
-        num_tickers=max(successful, len(req.tickers)),
-    )
+        all_trades: list[dict] = []
+        if not req.data_only:
+            for item in items:
+                if item["data_found"] and item.get("results") and item["results"].get("trades"):
+                    all_trades.extend(item["results"]["trades"])
 
-    return {
-        "strategy_name": req.strategy_name,
-        "requested_count": len(req.tickers),
-        "successful_count": successful,
-        "items": items,
-        "all_trades": allocated_trades,
-        "portfolio_summary": portfolio_summary,
-    }
+        allocated_trades, portfolio_summary = apply_portfolio_allocation(
+            all_trades=all_trades,
+            allocation_strategy=req.allocation_strategy,
+            total_capital=req.total_capital,
+            fixed_limit=req.fixed_limit,
+            num_tickers=max(successful, len(req.tickers)),
+        )
+
+        return {
+            "strategy_name": req.strategy_name,
+            "requested_count": len(req.tickers),
+            "successful_count": successful,
+            "items": items,
+            "all_trades": allocated_trades,
+            "portfolio_summary": portfolio_summary,
+        }
+    finally:
+        BACKTESTS_IN_FLIGHT.dec()
+        await backtest_semaphore.release(token)
 
 
 @app.post("/engine/scan")

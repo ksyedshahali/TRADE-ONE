@@ -160,8 +160,12 @@ services:
     environment:
       APP_ENV: production
       MARKET_DATA_SERVICE_URL: http://market-data-service:8002
+      REDIS_URL: redis://redis:6379/0
+      BACKTEST_MAX_CONCURRENCY: "2"
+      BACKTEST_LOCK_TTL_SECONDS: "180"
     depends_on:
       - market-data-service
+      - redis
     networks:
       - tradeone-net
 
