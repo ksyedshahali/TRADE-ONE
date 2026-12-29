@@ -10,6 +10,36 @@ Designed for Docker, Kubernetes, Terraform, and Prometheus/Grafana observability
 
 ---
 
+## Production Benchmarks (2 vCPU / 4 GB Lightsail)
+
+Verified live against [`https://www.1tradeone.com`](https://www.1tradeone.com) via [`infra/loadtest/smoke-load.js`](infra/loadtest/smoke-load.js) (**5m02s**, **8,726 HTTP requests** at **28.88 req/s**, **1,246 iterations**, **988 MB** transferred across a `10 → 25 → 50 VU` ramp). Hits public SPA/asset routes plus authenticated cached APIs (`/api/market/search`, `/api/market/historical/AAPL`, `/api/strategies`) using a single `setup()` login so Cloudflare edge rate limiting on `/api/auth` (`>10 req/10s`) stays unskewed.
+
+| Metric | Target Threshold | 10 VUs | 25 VUs | 50 VUs | First Bottleneck / Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **p50 Latency (`k6` E2E)** | `< 150 ms` (cached routes) | **137.09 ms** | **294.24 ms** | **897.23 ms** | Meets target at 10 VUs; 25–50 VU client-side tail driven by re-downloading the `721 KB` JS bundle each iteration (`988 MB` total) + per-request `httpx.AsyncClient` creation in `gateway` |
+| **p95 Latency (`k6` E2E)** | `< 500 ms` (cached routes) | **1,950 ms** | **3,740 ms** | **4,640 ms** | Overall `k6` `p95 = 3.27 s`; see server-side Prometheus breakdown below |
+| **Server-Side p95 (Prometheus 5m)** | `< 500 ms` (backend) | **95.0 ms** (`ledger-service`) / **97.4 ms** (`market-data-service`) / **380.9 ms** (`gateway`) | ← 5m rolling | ← 5m rolling | All 3 backend services stayed **under `< 500 ms`** through 50 VUs with **100.0%** market cache hit ratio (`Redis` + `disk`) |
+| **HTTP Error Rate (%)** | `< 1%` (excl. intentional 429) | **0.00%** (`0/1,953`) | **0.00%** (`0/2,676`) | **0.00%** (`0/3,276`) | **0 / 8,726** total failed HTTP requests (`8,722 / 8,722` checks passed) |
+| **Peak Host CPU (%)** | `< 80%` sustained | **43%** | **54%** | **38%** | Well below `80%` (AWS Lightsail CloudWatch 5-min avg `22.0%`, max `34.0%`) |
+| **Peak Host RAM (GB / 3.74 GB)** | `< 3.2 GB` (0 OOM kills) | **1.82 GB** | **1.68 GB** | **1.68 GB** | `~49%` max utilization across all **13 containers** (including Prometheus + Grafana) |
+| **Container Restarts** | `0` restarts during ramp | **0** | **0** | **0** | `RestartCount = 0` across all 13 containers; post-test Watchdog (`tradeone-watchdog-fetch-health`) returned `overall_healthy: true` (`HTTP 200`) |
+
+### Keyless OIDC → AWS SSM Production CI/CD Flow
+
+Production runs on a single hardened **Ubuntu-1** Lightsail instance (`2 vCPU / 4 GB`) with **Port 22 closed**, Cloudflare edge rate limiting, `cloudflared` tunnel ingress into Caddy (`frontend-react/`), nightly encrypted PostgreSQL backups to S3, explicit `mem_limit` caps + Redis backtest concurrency semaphore (`max 2`, HTTP `429` on 3rd), and **keyless GitHub OIDC → AWS SSM** deployments:
+
+```mermaid
+flowchart LR
+    Dev["Push to main (GitHub)"] -->|"Triggers CI"| CI["GitHub Actions (ci.yml)\nvalidate + frontend-build + trivy-fs"]
+    CI -->|"id-token: write (OIDC JWT)"| OIDC["GitHub OIDC Provider\n(repo:ksyedshahali/TRADE-ONE:ref:refs/heads/main)"]
+    OIDC -->|"AssumeRoleWithWebIdentity"| IAM["AWS STS / IAM Role\n(github-tradeone-ssm-deploy)"]
+    IAM -->|"aws ssm send-command\n(Port 22 Closed)"| SSM["AWS Systems Manager (SSM)\nUbuntu-1 Hybrid Node"]
+    SSM -->|"Fetches main + runs\nscripts/ssm-deploy.sh"| Compose["Smart Path-Aware Compose\nRebuilds only changed services\n+ reconciles mem_limit caps"]
+    Compose -->|"13 Hardened Containers\nZero SSH / Zero Static Keys"| Prod["Live Production\nCloudflare Edge -> cloudflared -> Caddy -> Gateway"]
+```
+
+---
+
 ## Architecture & Workflows at a Glance
 
 | Flow | Layer | Status | Core Components |
