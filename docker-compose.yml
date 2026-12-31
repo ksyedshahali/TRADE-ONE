@@ -147,7 +147,7 @@ services:
       BROKER_SERVICE_URL: http://broker-service:8004
       LEDGER_SERVICE_URL: http://ledger-service:8005
       AI_ASSISTANT_URL: http://ai-assistant:8006
-      FRONTEND_URL: http://localhost:8501
+      FRONTEND_URL: http://localhost
     ports:
       - "8000:8000"
     depends_on:
@@ -163,15 +163,14 @@ services:
   frontend:
     build:
       context: .
-      dockerfile: frontend/Dockerfile
+      dockerfile: frontend-react/Dockerfile
     container_name: tradeone-frontend
     env_file:
       - .env
     environment:
-      GATEWAY_URL: http://gateway:8000
-      NSE_SYMBOLS_CACHE_PATH: /app/data/nse_symbols_cache.csv
+      TRADEONE_DOMAIN: ":80"
     ports:
-      - "8501:8501"
+      - "80:80"
     depends_on:
       - gateway
     networks:
