@@ -11,6 +11,7 @@ import {
 } from "./api";
 import { AdminUsersView } from "./components/AdminUsersView";
 import { AiAnalystDock } from "./components/AiAnalystDock";
+import { AppFooter } from "./components/AppFooter";
 import { AuthView } from "./components/AuthView";
 import {
   BacktestSnapshot,
@@ -24,6 +25,60 @@ import { LedgerView } from "./components/LedgerView";
 import { TabId, WorkspaceTopBar } from "./components/WorkspaceTopBar";
 
 const PENDING_REQ_TOKEN_KEY = "tradeone_pending_request_token";
+
+const TAB_SLUGS: Record<TabId, string> = {
+  backtester: "backtester",
+  broker: "broker-auto-trade",
+  ledger: "ledger",
+  admin: "admin",
+};
+
+function parseRouteTab(pathname: string): TabId | null {
+  const parts = pathname
+    .split("/")
+    .map((p) => {
+      try {
+        return decodeURIComponent(p).trim().toLowerCase();
+      } catch {
+        return p.trim().toLowerCase();
+      }
+    })
+    .filter(Boolean);
+
+  if (parts.length === 0) return null;
+
+  const matchSegment = (seg: string): TabId | null => {
+    if (seg === "backtester") return "backtester";
+    if (
+      seg === "broker" ||
+      seg === "broker-auto-trade" ||
+      seg === "broker&auto-trade" ||
+      seg === "automate"
+    ) {
+      return "broker";
+    }
+    if (seg === "ledger" || seg === "strategies") return "ledger";
+    if (seg === "admin") return "admin";
+    return null;
+  };
+
+  return matchSegment(parts[0]) || (parts.length >= 2 ? matchSegment(parts[1]) : null);
+}
+
+function buildWorkspacePath(username: string, tab: TabId): string {
+  const slug = TAB_SLUGS[tab];
+  const cleanUser = encodeURIComponent((username || "user").trim().toLowerCase());
+  return `/${cleanUser}/${slug}`;
+}
+
+function syncBrowserUrl(path: string, replace = false) {
+  if (window.location.pathname === path && !window.location.search) return;
+  if (replace) {
+    window.history.replaceState({}, "", path);
+  } else {
+    window.history.pushState({}, "", path);
+  }
+}
 
 function createInitialBacktesterState(): BacktesterWorkspaceState {
   return {
@@ -107,6 +162,7 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const initialRouteTab = parseRouteTab(window.location.pathname);
     const params = new URLSearchParams(window.location.search);
     const reqToken = params.get("request_token");
     if (reqToken) {
@@ -120,11 +176,13 @@ export const App: React.FC = () => {
       setAiDockOpen(false);
       setBrokerBanner({ connected: false, funds: null, expiredWarning: null });
       setSessionNotice(reason ? `Session ended: ${reason}` : "Session expired. Please sign in.");
+      syncBrowserUrl("/login", true);
     });
 
     const token = getStoredToken();
     if (!token) {
       setBootstrapping(false);
+      syncBrowserUrl("/login", true);
       return;
     }
 
@@ -132,13 +190,21 @@ export const App: React.FC = () => {
       try {
         const profile = await api.getMe();
         setUser(profile);
-        if (profile.Role.toLowerCase() === "admin") {
-          setActiveTab("admin");
+        const profileIsAdmin = profile.Role.toLowerCase() === "admin";
+        const hasPendingReq = Boolean(sessionStorage.getItem(PENDING_REQ_TOKEN_KEY));
+        let targetTab: TabId = profileIsAdmin ? "admin" : "backtester";
+        if (hasPendingReq) {
+          targetTab = "broker";
+        } else if (initialRouteTab && (initialRouteTab !== "admin" || profileIsAdmin)) {
+          targetTab = initialRouteTab;
         }
+        setActiveTab(targetTab);
+        syncBrowserUrl(buildWorkspacePath(profile.Username, targetTab), true);
         await processPendingRequestToken();
         await refreshBrokerBanner();
       } catch {
         clearStoredToken();
+        syncBrowserUrl("/login", true);
       } finally {
         setBootstrapping(false);
       }
@@ -147,12 +213,32 @@ export const App: React.FC = () => {
     return () => setUnauthorizedHandler(null);
   }, [processPendingRequestToken, refreshBrokerBanner]);
 
+  useEffect(() => {
+    if (!user) return;
+    const isUserAdmin = user.Role.toLowerCase() === "admin";
+    function onPopState() {
+      const routeTab = parseRouteTab(window.location.pathname);
+      if (routeTab && (routeTab !== "admin" || isUserAdmin)) {
+        setActiveTab(routeTab);
+        if (routeTab === "broker") {
+          void refreshBrokerBanner();
+        }
+      }
+    }
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [user, refreshBrokerBanner]);
+
   async function handleAuthenticated(profile: UserProfile) {
     setSessionNotice(null);
     setUser(profile);
     setBtState(createInitialBacktesterState());
     setLastSnapshot(null);
-    setActiveTab(profile.Role.toLowerCase() === "admin" ? "admin" : "backtester");
+    const profileIsAdmin = profile.Role.toLowerCase() === "admin";
+    const hasPendingReq = Boolean(sessionStorage.getItem(PENDING_REQ_TOKEN_KEY));
+    const targetTab: TabId = hasPendingReq ? "broker" : profileIsAdmin ? "admin" : "backtester";
+    setActiveTab(targetTab);
+    syncBrowserUrl(buildWorkspacePath(profile.Username, targetTab), false);
     await processPendingRequestToken();
     await refreshBrokerBanner();
   }
@@ -169,6 +255,7 @@ export const App: React.FC = () => {
     setBtState(createInitialBacktesterState());
     setLastSnapshot(null);
     setBrokerBanner({ connected: false, funds: null, expiredWarning: null });
+    syncBrowserUrl("/login", true);
   }
 
   function handleLoadStrategy(strategy: SavedStrategy) {
@@ -191,8 +278,8 @@ export const App: React.FC = () => {
       const nextTickers =
         strategy.Ticker && strategy.Ticker.toUpperCase() !== "PORTFOLIO"
           ? strategy.Ticker.split(",")
-              .map((s) => s.trim().toUpperCase())
-              .filter(Boolean)
+            .map((s) => s.trim().toUpperCase())
+            .filter(Boolean)
           : prev.tickers;
       return {
         ...prev,
@@ -201,7 +288,7 @@ export const App: React.FC = () => {
         sellRule: nextSell,
       };
     });
-    setActiveTab("backtester");
+    handleSelectTab("backtester");
   }
 
   if (bootstrapping) {
@@ -231,16 +318,22 @@ export const App: React.FC = () => {
   const isAdmin = user.Role.toLowerCase() === "admin";
   const hasSidebar = activeTab === "backtester" || activeTab === "broker";
 
+  function handleSelectTab(tab: TabId) {
+    const allowedTab = tab === "admin" && !isAdmin ? "backtester" : tab;
+    setActiveTab(allowedTab);
+    if (user) {
+      syncBrowserUrl(buildWorkspacePath(user.Username, allowedTab), false);
+    }
+    if (allowedTab === "broker") {
+      void refreshBrokerBanner();
+    }
+  }
+
   const topHeaderNode = (
     <WorkspaceTopBar
       user={user}
       activeTab={activeTab}
-      onSelectTab={(tab) => {
-        setActiveTab(tab);
-        if (tab === "broker") {
-          void refreshBrokerBanner();
-        }
-      }}
+      onSelectTab={handleSelectTab}
       onLogout={handleLogout}
       hasSidebar={hasSidebar}
       sidebarCollapsed={sidebarCollapsed}
@@ -249,8 +342,15 @@ export const App: React.FC = () => {
     />
   );
 
+  const footerNode = (
+    <AppFooter
+      variant="workspace"
+      hasAiPill={activeTab !== "admin" && !aiDockOpen}
+    />
+  );
+
   return (
-    <>
+    <div className="app-page">
       {activeTab === "backtester" && (
         <BacktesterView
           state={btState}
@@ -259,8 +359,7 @@ export const App: React.FC = () => {
           onSnapshotChange={setLastSnapshot}
           sidebarCollapsed={sidebarCollapsed}
           onCollapseSidebar={() => setSidebarCollapsed(true)}
-          onOpenAutomate={() => setActiveTab("broker")}
-          onToggleAiDock={() => setAiDockOpen((prev) => !prev)}
+          onOpenAutomate={() => handleSelectTab("broker")}
           onStrategySaved={() => setLedgerRefreshSignal((n) => n + 1)}
           topHeader={topHeaderNode}
         />
@@ -271,7 +370,7 @@ export const App: React.FC = () => {
           currentUser={user}
           sidebarCollapsed={sidebarCollapsed}
           onCollapseSidebar={() => setSidebarCollapsed(true)}
-          onBackToDashboard={() => setActiveTab("backtester")}
+          onBackToDashboard={() => handleSelectTab("backtester")}
           onLoadStrategy={handleLoadStrategy}
           onBrokerBannerSync={() => void refreshBrokerBanner()}
           externalNotice={oauthNotice}
@@ -295,8 +394,10 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {footerNode}
+
       {activeTab !== "admin" && <AiAnalystDock isOpen={aiDockOpen} onToggle={setAiDockOpen} />}
-    </>
+    </div>
   );
 };
 

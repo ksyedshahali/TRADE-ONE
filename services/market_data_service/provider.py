@@ -1,9 +1,13 @@
+import csv
 import datetime
 import io
+import json
 import os
 import random
 import time
-from typing import Optional
+import urllib.error
+import urllib.request
+from typing import Any, Optional
 
 import pandas as pd
 from prometheus_client import Counter
@@ -41,23 +45,25 @@ MARKET_SUFFIXES = {
 }
 
 
-_SEARCH_CACHE_TTL_SECONDS = 900
-_search_cache: dict[tuple[str, str], tuple[float, list[dict[str, str]]]] = {}
+TICKER_DIRECTORY_TTL_SECONDS = 86400
+TICKER_DIRECTORY_FALLBACK_COOLDOWN_SECONDS = 900
 
-_US_EXCHANGE_CODES = {
-    "NMS": "NASDAQ",
-    "NGM": "NASDAQ",
-    "NCM": "NASDAQ",
-    "NAS": "NASDAQ",
-    "NASDAQ": "NASDAQ",
-    "NYQ": "NYSE",
-    "NYS": "NYSE",
-    "NYSE": "NYSE",
-    "ASE": "NYSE American",
-    "AMEX": "NYSE American",
-    "PCX": "NYSE Arca",
-    "BTS": "Cboe BZX",
+NSE_EQUITY_CSV_URLS = (
+    "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
+    "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
+)
+NASDAQ_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
+OTHER_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
+
+_ALLOWED_NSE_SERIES = {"EQ", "BE", "BZ", "SM", "ST"}
+_OTHER_EXCHANGE_NAMES = {
+    "N": "NYSE",
+    "A": "NYSE American",
+    "P": "NYSE Arca",
+    "Z": "Cboe BZX",
+    "V": "IEX",
 }
+_ticker_dir_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 def _strip_exchange_suffix(ticker: str, market_code: str) -> str:
@@ -189,85 +195,208 @@ def _fetch_from_yfinance(
     return df[df["Volume"] > 0].dropna()
 
 
-def search_symbols(query: str, market: str = "US", limit: int = 12) -> list[dict[str, str]]:
-    """Search Yahoo Finance for ticker symbols and company names within the requested market."""
-    q = (query or "").strip()
-    if len(q) < 2:
-        return []
-    market_code, _ = _normalize_market(market)
-    cache_key = (market_code, q.upper())
-    now = time.time()
-    cached = _search_cache.get(cache_key)
-    if cached and (now - cached[0]) < _SEARCH_CACHE_TTL_SECONDS:
-        return cached[1][:limit]
+def _empty_ticker_directory(market_code: str) -> dict[str, Any]:
+    return {
+        "market": market_code,
+        "source": "fallback",
+        "cached": False,
+        "updated_at": None,
+        "count": 0,
+        "tickers": [],
+    }
 
+
+def _fetch_remote_text(
+    url: str,
+    *,
+    referer: Optional[str] = None,
+    timeout: float = 10.0,
+) -> Optional[str]:
+    """Fetch plain-text/CSV feed safely; 403/network blocks return None quietly for silent fallback."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/csv,text/plain,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        import yfinance as yf
-
-        srch = yf.Search(
-            q,
-            max_results=max(limit * 2, 20),
-            news_count=0,
-            lists_count=0,
-            include_cb=False,
-            enable_fuzzy_query=True,
-            raise_errors=False,
-        )
-        quotes = getattr(srch, "quotes", None) or []
-    except Exception as exc:
-        logger.warning(f"Symbol search failed for query={q!r} market={market_code}: {exc}")
-        return []
-
-    results: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for item in quotes:
-        if not isinstance(item, dict):
-            continue
-        quote_type = str(item.get("quoteType") or "").upper()
-        if quote_type and quote_type not in {"EQUITY", "ETF"}:
-            continue
-
-        raw_sym = str(item.get("symbol") or "").strip().upper()
-        if not raw_sym:
-            continue
-
-        raw_exch = str(item.get("exchange") or "").strip().upper()
-        exch_disp = str(item.get("exchDisp") or "").strip()
-        exch_disp_upper = exch_disp.upper()
-
-        if market_code == "US":
-            if "." in raw_sym:
-                continue
-            mapped_exch = _US_EXCHANGE_CODES.get(raw_exch)
-            if not mapped_exch:
-                if "NASDAQ" in exch_disp_upper:
-                    mapped_exch = "NASDAQ"
-                elif "NYSE" in exch_disp_upper:
-                    mapped_exch = exch_disp or "NYSE"
-                else:
-                    continue
-            clean_sym = raw_sym
-        elif market_code == "NSE":
-            if not raw_sym.endswith(".NS"):
-                continue
-            clean_sym = raw_sym[:-3]
-            mapped_exch = "NSE"
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status_code = getattr(resp, "status", 200)
+            if status_code == 403:
+                logger.info(f"Upstream ticker feed returned HTTP 403 for {url}; using fallback")
+                return None
+            if status_code and status_code >= 400:
+                logger.info(f"Upstream ticker feed returned HTTP {status_code} for {url}; using fallback")
+                return None
+            raw_bytes = resp.read()
+        return raw_bytes.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            logger.info(f"Upstream ticker feed returned HTTP 403 for {url}; falling back silently")
         else:
-            if not raw_sym.endswith(".BO"):
-                continue
-            clean_sym = raw_sym[:-3]
-            mapped_exch = "BSE"
+            logger.info(f"Upstream ticker feed HTTP {exc.code} for {url}; using fallback")
+        return None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        logger.info(f"Upstream ticker feed unavailable for {url}: {exc}")
+        return None
 
-        if clean_sym in seen:
+
+def _parse_nse_equity_csv(raw_csv: str) -> list[dict[str, str]]:
+    """Parse NSE EQUITY_L.csv into validated {symbol, name, exchange} rows."""
+    cleaned = (raw_csv or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        return []
+    reader = csv.DictReader(io.StringIO(cleaned))
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in reader:
+        if not isinstance(row, dict):
             continue
-        seen.add(clean_sym)
-        name = str(item.get("shortname") or item.get("longname") or clean_sym).strip()
-        results.append({"symbol": clean_sym, "name": name, "exchange": mapped_exch})
-        if len(results) >= limit:
-            break
+        norm = {(k or "").strip().upper(): (v or "").strip() for k, v in row.items()}
+        series = (norm.get("SERIES") or "").upper()
+        if series and series not in _ALLOWED_NSE_SERIES:
+            continue
+        raw_sym = norm.get("SYMBOL") or ""
+        try:
+            sym = validate_ticker_symbol(raw_sym)
+        except ValueError:
+            continue
+        if sym in seen:
+            continue
+        seen.add(sym)
+        name = (norm.get("NAME OF COMPANY") or sym)[:120].strip() or sym
+        items.append({"symbol": sym, "name": name, "exchange": "NSE"})
+    return items
 
-    _search_cache[cache_key] = (now, results)
-    return results
+
+def _parse_nasdaq_trader_txt(raw_txt: str, *, other_listed: bool = False) -> list[dict[str, str]]:
+    """Parse Nasdaq Trader nasdaqlisted.txt / otherlisted.txt into validated ticker rows."""
+    cleaned = (raw_txt or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        return []
+    reader = csv.DictReader(io.StringIO(cleaned), delimiter="|")
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in reader:
+        if not isinstance(row, dict):
+            continue
+        norm = {(k or "").strip().upper(): (v or "").strip() for k, v in row.items()}
+        if other_listed:
+            raw_sym = norm.get("ACT SYMBOL") or norm.get("CQS SYMBOL") or ""
+        else:
+            raw_sym = norm.get("SYMBOL") or ""
+        if not raw_sym or raw_sym.upper().startswith("FILE CREATION TIME"):
+            continue
+        if (norm.get("TEST ISSUE") or "").upper() == "Y":
+            continue
+        try:
+            sym = validate_ticker_symbol(raw_sym)
+        except ValueError:
+            continue
+        if sym in seen:
+            continue
+        seen.add(sym)
+        name = (norm.get("SECURITY NAME") or sym)[:120].strip() or sym
+        if other_listed:
+            exch_code = (norm.get("EXCHANGE") or "").upper()
+            exchange = _OTHER_EXCHANGE_NAMES.get(exch_code, "NYSE")
+        else:
+            exchange = "NASDAQ"
+        items.append({"symbol": sym, "name": name, "exchange": exchange})
+    return items
+
+
+def _fetch_nse_directory() -> Optional[list[dict[str, str]]]:
+    for url in NSE_EQUITY_CSV_URLS:
+        raw_csv = _fetch_remote_text(url, referer="https://www.nseindia.com/")
+        if raw_csv:
+            parsed = _parse_nse_equity_csv(raw_csv)
+            if parsed:
+                return parsed
+    return None
+
+
+def _fetch_us_directory() -> Optional[list[dict[str, str]]]:
+    nasdaq_raw = _fetch_remote_text(NASDAQ_LISTED_URL)
+    other_raw = _fetch_remote_text(OTHER_LISTED_URL)
+    combined: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in _parse_nasdaq_trader_txt(nasdaq_raw or "", other_listed=False):
+        if row["symbol"] not in seen:
+            seen.add(row["symbol"])
+            combined.append(row)
+    for row in _parse_nasdaq_trader_txt(other_raw or "", other_listed=True):
+        if row["symbol"] not in seen:
+            seen.add(row["symbol"])
+            combined.append(row)
+    return combined or None
+
+
+def get_ticker_directory(market: str = "NSE") -> dict[str, Any]:
+    """Return 24h Redis-cached exchange ticker list, failing over silently on upstream/403 errors."""
+    market_code, _ = _normalize_market(market)
+    if market_code == "BSE":
+        return _empty_ticker_directory("BSE")
+
+    cache_key = f"tradeone:tickers:{market_code}:v1"
+    cooldown_key = f"tradeone:tickers:{market_code}:cooldown"
+    redis_client = _get_redis_client()
+
+    if redis_client is not None:
+        try:
+            raw_cached = redis_client.get(cache_key)
+            if raw_cached:
+                parsed = json.loads(raw_cached)
+                if isinstance(parsed, dict) and isinstance(parsed.get("tickers"), list) and parsed["tickers"]:
+                    return {**parsed, "cached": True}
+            if redis_client.get(cooldown_key):
+                return _empty_ticker_directory(market_code)
+        except Exception as exc:
+            logger.warning(f"Redis ticker directory read failed for {market_code}: {exc}")
+    else:
+        entry = _ticker_dir_cache.get(market_code)
+        if entry is not None:
+            expires_at, cached_payload = entry
+            if time.time() < expires_at:
+                return {**cached_payload, "cached": bool(cached_payload.get("tickers"))}
+
+    items = _fetch_nse_directory() if market_code == "NSE" else _fetch_us_directory()
+    if not items:
+        fallback = _empty_ticker_directory(market_code)
+        if redis_client is not None:
+            try:
+                redis_client.set(cooldown_key, "1", ex=TICKER_DIRECTORY_FALLBACK_COOLDOWN_SECONDS)
+            except Exception as exc:
+                logger.warning(f"Redis cooldown write failed for {market_code}: {exc}")
+        else:
+            _ticker_dir_cache[market_code] = (
+                time.time() + TICKER_DIRECTORY_FALLBACK_COOLDOWN_SECONDS,
+                fallback,
+            )
+        return fallback
+
+    updated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    payload: dict[str, Any] = {
+        "market": market_code,
+        "source": "nse_live" if market_code == "NSE" else "nasdaq_trader",
+        "cached": False,
+        "updated_at": updated_at,
+        "count": len(items),
+        "tickers": items,
+    }
+    if redis_client is not None:
+        try:
+            redis_client.set(cache_key, json.dumps(payload), ex=TICKER_DIRECTORY_TTL_SECONDS)
+        except Exception as exc:
+            logger.warning(f"Redis ticker directory write failed for {market_code}: {exc}")
+    else:
+        _ticker_dir_cache[market_code] = (time.time() + TICKER_DIRECTORY_TTL_SECONDS, payload)
+    return payload
 
 
 def _is_weekend_only_range(start_d: datetime.date, end_d: datetime.date) -> bool:

@@ -18,18 +18,18 @@ import {
   api,
 } from "../api";
 import { getChartTheme, useTheme } from "../theme";
-import { formatStockDate } from "../utils/format";
+import { downloadCsv, formatStockDate } from "../utils/format";
 import {
   ActivityIcon,
   AlertCircleIcon,
   AlertTriangleIcon,
-  BotIcon,
   BrandLogoIcon,
   ChartLineIcon,
   CheckCircleIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   DatabaseIcon,
+  DownloadIcon,
   InfoIcon,
   PanelLeftCloseIcon,
   PlayIcon,
@@ -57,6 +57,10 @@ export const TIMEFRAME_OPTIONS: Array<{ label: string; code: TimeframeCode }> = 
 ];
 
 const INTRADAY_CODES = new Set<TimeframeCode>(["5m", "15m", "30m", "1h"]);
+
+type OhlcvSortCol = "Date" | "Open" | "High" | "Low" | "Close" | "Volume";
+type SortDir = "asc" | "desc";
+const OHLCV_COLUMNS: readonly OhlcvSortCol[] = ["Date", "Open", "High", "Low", "Close", "Volume"];
 
 function isoDaysAgo(days: number): string {
   const dt = new Date();
@@ -106,7 +110,6 @@ interface BacktesterViewProps {
   sidebarCollapsed: boolean;
   onCollapseSidebar: () => void;
   onOpenAutomate: () => void;
-  onToggleAiDock: () => void;
   onStrategySaved: () => void;
   topHeader: React.ReactNode;
 }
@@ -119,7 +122,6 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
   sidebarCollapsed,
   onCollapseSidebar,
   onOpenAutomate,
-  onToggleAiDock,
   onStrategySaved,
   topHeader,
 }) => {
@@ -131,8 +133,21 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
   const [selectedTickerIdx, setSelectedTickerIdx] = useState(0);
   const [openHoldingsExpanded, setOpenHoldingsExpanded] = useState(false);
   const [expandedDataTickers, setExpandedDataTickers] = useState<Record<string, boolean>>({});
+  const [ohlcvSortByTicker, setOhlcvSortByTicker] = useState<
+    Record<string, { col: OhlcvSortCol; dir: SortDir }>
+  >({});
   const { theme } = useTheme();
   const chartColors = useMemo(() => getChartTheme(theme), [theme]);
+
+  function toggleOhlcvSort(ticker: string, col: OhlcvSortCol) {
+    setOhlcvSortByTicker((prev) => {
+      const cur = prev[ticker] || { col: "Date" as OhlcvSortCol, dir: "asc" as SortDir };
+      if (cur.col === col) {
+        return { ...prev, [ticker]: { col, dir: cur.dir === "asc" ? "desc" : "asc" } };
+      }
+      return { ...prev, [ticker]: { col, dir: "desc" } };
+    });
+  }
 
   const today = getTodayIso();
   const minDate = "1995-01-01";
@@ -559,21 +574,15 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
         <div className="sidebar-section">
           <h2 className="sidebar-section-header">
             <span className="sidebar-section-num">4</span>
-            <span>Automate &amp; AI</span>
+            <span>Automate</span>
           </h2>
           <button
             type="button"
             className="btn btn-full"
-            style={{ marginBottom: 8 }}
             onClick={onOpenAutomate}
           >
             <SettingsIcon size={15} />
             <span>Automate Trade Setup</span>
-          </button>
-
-          <button type="button" className="btn btn-full" onClick={onToggleAiDock}>
-            <BotIcon size={15} />
-            <span>AI Analyst</span>
           </button>
         </div>
       </aside>
@@ -656,7 +665,39 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                   Close, Volume).
                 </div>
               </div>
-              <span className="badge badge-info">{snapshot.tfLabel}</span>
+              <div className="row" style={{ gap: 8 }}>
+                {loadedItems.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      const rows: Array<Array<string | number>> = [];
+                      for (const it of loadedItems) {
+                        for (const r of it.ohlcv) {
+                          rows.push([
+                            it.ticker,
+                            r.Date,
+                            r.Open,
+                            r.High,
+                            r.Low,
+                            r.Close,
+                            r.Volume,
+                          ]);
+                        }
+                      }
+                      downloadCsv(
+                        `tradeone_ohlcv_${loadedItems.map((i) => i.ticker).join("_")}.csv`,
+                        ["Ticker", "Date", "Open", "High", "Low", "Close", "Volume"],
+                        rows
+                      );
+                    }}
+                  >
+                    <DownloadIcon size={13} />
+                    <span>Download All CSV</span>
+                  </button>
+                )}
+                <span className="badge badge-info">{snapshot.tfLabel}</span>
+              </div>
             </div>
 
             {loadedItems.length === 0 ? (
@@ -669,6 +710,17 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
             ) : (
               loadedItems.map((item) => {
                 const isExpanded = !!expandedDataTickers[item.ticker];
+                const sortCfg = ohlcvSortByTicker[item.ticker] || {
+                  col: "Date" as OhlcvSortCol,
+                  dir: "asc" as SortDir,
+                };
+                const sortedOhlcv = [...item.ohlcv].sort((a, b) => {
+                  const mult = sortCfg.dir === "asc" ? 1 : -1;
+                  if (sortCfg.col === "Date") {
+                    return String(a.Date).localeCompare(String(b.Date)) * mult;
+                  }
+                  return (Number(a[sortCfg.col]) - Number(b[sortCfg.col])) * mult;
+                });
                 return (
                   <div key={item.ticker} className="st-expander">
                     <button
@@ -690,6 +742,23 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
 
                     {isExpanded && (
                       <div className="st-expander-body">
+                        <div className="row" style={{ justifyContent: "flex-end", marginBottom: 10 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              downloadCsv(
+                                `${item.ticker}_ohlcv.csv`,
+                                ["Date", "Open", "High", "Low", "Close", "Volume"],
+                                sortedOhlcv.map((r) => [r.Date, r.Open, r.High, r.Low, r.Close, r.Volume])
+                              )
+                            }
+                          >
+                            <DownloadIcon size={13} />
+                            <span>Download {item.ticker} CSV</span>
+                          </button>
+                        </div>
+
                         {item.ohlcv.length > 1 && (
                           <div style={{ width: "100%", height: 225, marginBottom: 14 }}>
                             <ResponsiveContainer>
@@ -740,16 +809,42 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                           <table>
                             <thead>
                               <tr>
-                                <th>Date</th>
-                                <th>Open</th>
-                                <th>High</th>
-                                <th>Low</th>
-                                <th>Close</th>
-                                <th>Volume</th>
+                                {OHLCV_COLUMNS.map((col) => {
+                                  const isActive = sortCfg.col === col;
+                                  const arrow = isActive
+                                    ? sortCfg.dir === "asc"
+                                      ? "▲"
+                                      : "▼"
+                                    : "↕";
+                                  return (
+                                    <th
+                                      key={col}
+                                      aria-sort={
+                                        isActive
+                                          ? sortCfg.dir === "asc"
+                                            ? "ascending"
+                                            : "descending"
+                                          : "none"
+                                      }
+                                    >
+                                      <button
+                                        type="button"
+                                        className={`th-sort-btn ${isActive ? "active" : ""}`}
+                                        onClick={() => toggleOhlcvSort(item.ticker, col)}
+                                        title={`Sort by ${col}`}
+                                      >
+                                        <span>{col}</span>
+                                        <span className="th-sort-arrow" aria-hidden="true">
+                                          {arrow}
+                                        </span>
+                                      </button>
+                                    </th>
+                                  );
+                                })}
                               </tr>
                             </thead>
                             <tbody>
-                              {item.ohlcv.map((row, idx) => (
+                              {sortedOhlcv.map((row, idx) => (
                                 <tr key={`${row.Date}-${idx}`}>
                                   <td>{formatStockDate(row.Date)}</td>
                                   <td>{row.Open.toFixed(2)}</td>
@@ -827,6 +922,27 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                     </button>
                     {openHoldingsExpanded && (
                       <div className="st-expander-body">
+                        <div className="row" style={{ justifyContent: "flex-end", marginBottom: 10 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              const headers = skipAlloc
+                                ? ["Ticker", "Entry Date", "Entry Price", "Current Date", "Last Price", "Status", "P&L (%)"]
+                                : ["Ticker", "Entry Date", "Entry Price", "Current Date", "Last Price", "Status", "Allocated", "P&L", "P&L (%)"];
+                              const rows = openTrades.map((tr) =>
+                                skipAlloc
+                                  ? [tr.Ticker, tr["Entry Date"], tr["Entry Price"], tr["Exit Date"], tr["Exit Price"], "Active", tr["P&L (%)"]]
+                                  : [tr.Ticker, tr["Entry Date"], tr["Entry Price"], tr["Exit Date"], tr["Exit Price"], "Active", tr["Allocated ()"] ?? "", tr["P&L ()"] ?? "", tr["P&L (%)"]]
+                              );
+                              downloadCsv("tradeone_active_holdings.csv", headers, rows);
+                            }}
+                          >
+                            <DownloadIcon size={13} />
+                            <span>Download Holdings CSV</span>
+                          </button>
+                        </div>
+
                         <div className="table-wrap">
                           <table>
                             <thead>
@@ -1025,22 +1141,40 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                       <h3 style={{ margin: 0, fontSize: "1rem", fontWeight: 700 }}>
                         <span className="mono">{activeItem.ticker}</span> Price &amp; Equity Curve
                       </h3>
-                      {items.length > 1 && (
-                        <div className="segmented-control segmented-control--inline">
-                          {items.map((it, idx) => (
-                            <button
-                              key={it.ticker}
-                              type="button"
-                              className={`segmented-btn ${
-                                idx === selectedTickerIdx ? "active" : ""
-                              }`}
-                              onClick={() => setSelectedTickerIdx(idx)}
-                            >
-                              {it.ticker}
-                            </button>
-                          ))}
-                        </div>
-                      )}
+                      <div className="row" style={{ gap: 8 }}>
+                        {activeItem.data_found && activeItem.ohlcv.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              downloadCsv(
+                                `${activeItem.ticker}_ohlcv.csv`,
+                                ["Date", "Open", "High", "Low", "Close", "Volume"],
+                                activeItem.ohlcv.map((r) => [r.Date, r.Open, r.High, r.Low, r.Close, r.Volume])
+                              )
+                            }
+                          >
+                            <DownloadIcon size={13} />
+                            <span>{activeItem.ticker} CSV</span>
+                          </button>
+                        )}
+                        {items.length > 1 && (
+                          <div className="segmented-control segmented-control--inline">
+                            {items.map((it, idx) => (
+                              <button
+                                key={it.ticker}
+                                type="button"
+                                className={`segmented-btn ${
+                                  idx === selectedTickerIdx ? "active" : ""
+                                }`}
+                                onClick={() => setSelectedTickerIdx(idx)}
+                              >
+                                {it.ticker}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     {!activeItem.data_found || !activeItem.results ? (
@@ -1173,9 +1307,29 @@ export const BacktesterView: React.FC<BacktesterViewProps> = ({
                 )}
 
                 {/* Consolidated Trade Ledger */}
-                <h3 style={{ margin: "1.25rem 0 0.6rem", fontSize: "1.05rem", fontWeight: 700 }}>
-                  Consolidated Trade Ledger
-                </h3>
+                <div className="page-header-row" style={{ margin: "1.25rem 0 0.6rem" }}>
+                  <h3 style={{ margin: 0, fontSize: "1.05rem", fontWeight: 700 }}>
+                    Consolidated Trade Ledger
+                  </h3>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      const headers = skipAlloc
+                        ? ["Ticker", "Entry Date", "Entry Price", "Exit Date", "Exit Price", "Exit Reason", "Status", "P&L (%)"]
+                        : ["Ticker", "Entry Date", "Entry Price", "Exit Date", "Exit Price", "Exit Reason", "Status", "Allocated", "P&L", "P&L (%)"];
+                      const rows = allTrades.map((tr) =>
+                        skipAlloc
+                          ? [tr.Ticker, tr["Entry Date"], tr["Entry Price"], tr["Exit Date"], tr["Exit Price"], tr["Exit Reason"] || "-", tr.Status, tr["P&L (%)"]]
+                          : [tr.Ticker, tr["Entry Date"], tr["Entry Price"], tr["Exit Date"], tr["Exit Price"], tr["Exit Reason"] || "-", tr.Status, tr["Allocated ()"] ?? "", tr["P&L ()"] ?? "", tr["P&L (%)"]]
+                      );
+                      downloadCsv("tradeone_backtest_trades.csv", headers, rows);
+                    }}
+                  >
+                    <DownloadIcon size={13} />
+                    <span>Download Trades CSV</span>
+                  </button>
+                </div>
                 <div className="table-wrap">
                   <table>
                     <thead>

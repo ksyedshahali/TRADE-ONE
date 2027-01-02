@@ -9,7 +9,7 @@ import {
   RefreshIcon,
   TrashIcon,
 } from "./Icons";
-import { formatStockDate } from "../utils/format";
+import { downloadCsv, formatStockDate } from "../utils/format";
 
 interface LedgerViewProps {
   onLoadStrategy: (strategy: SavedStrategy) => void;
@@ -149,10 +149,52 @@ export const LedgerView: React.FC<LedgerViewProps> = ({ onLoadStrategy, refreshS
       <hr className="st-divider" />
 
       <div className="st-section">
-        <h2 className="page-title" style={{ margin: "0 0 12px", fontSize: "1.12rem" }}>
-          <CheckCircleIcon size={18} />
-          <span>Strategy Trigger Ledger (Confirmed Orders)</span>
-        </h2>
+        <div className="page-header-row" style={{ marginBottom: 12 }}>
+          <h2 className="page-title" style={{ margin: 0, fontSize: "1.12rem" }}>
+            <CheckCircleIcon size={18} />
+            <span>Strategy Trigger Ledger (Confirmed Orders)</span>
+          </h2>
+          {trades.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() =>
+                downloadCsv(
+                  "tradeone_confirmed_trades.csv",
+                  [
+                    "TradeID",
+                    "Broker Order ID",
+                    "Ticker",
+                    "Entry Date",
+                    "Entry Price",
+                    "Exit Date",
+                    "Exit Price",
+                    "P&L (%)",
+                    "Bars Held",
+                    "Order Status",
+                    "Status",
+                  ],
+                  trades.map((tr) => [
+                    tr.TradeID,
+                    tr["Broker Order ID"] || "-",
+                    tr.Ticker,
+                    tr["Entry Date"] || "-",
+                    tr["Entry Price"] ?? "",
+                    tr["Exit Date"] || "-",
+                    tr["Exit Price"] ?? "",
+                    tr["P&L (%)"] ?? "",
+                    tr["Bars Held"],
+                    tr["Order Status"] || "-",
+                    tr.Status || "-",
+                  ])
+                )
+              }
+            >
+              <DownloadIcon size={13} />
+              <span>Download CSV</span>
+            </button>
+          )}
+        </div>
 
         {trades.length === 0 ? (
           <div className="st-alert st-alert-info">
