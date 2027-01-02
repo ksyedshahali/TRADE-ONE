@@ -1,7 +1,7 @@
 # AGENTS.md
 
 ## Architecture (Trade One v5)
-- **Active Frontend (`frontend-react/`):** React + TypeScript + Vite SPA served by Caddy (`Caddyfile`), routing `/api/*` and `/kite/callback*` to `gateway/` port `8000` (behind `cloudflared` in production). **Never edit legacy `frontend/`**.
+- **Active Frontend (`frontend-react/`):** React + TypeScript + Vite SPA served by Caddy (`Caddyfile`), routing `/api/*` and `/kite/callback*` to `gateway/` port `8000` (behind `cloudflared` in production).
 - **Backend (`gateway/` + `services/`):** FastAPI gateway (`gateway/`, port `8000`) fronting 6 microservices:
   - `services/auth_service` (`8001`)
   - `services/market_data_service` (`8002`)
@@ -29,5 +29,5 @@ Run these checks before completing changes (on Windows use `.\.venv\Scripts\pyth
 ## Hard Boundaries
 - **Secrets & Untracked Files:** Never commit `.env`, `*.pem`, `HEALTH_CHECK_TOKEN`, API secrets, or `Resume-TradeOne.ps1`. Never add `VITE_*` variables or secrets to `frontend-react/`.
 - **Health Endpoint Security:** Never expose `/api/health/deep` or `/health/deep` without enforcing `X-Health-Token` validation.
-- **Legacy Frontend:** Never modify `frontend/`; all UI work belongs in `frontend-react/`. Do not invent JS test scripts (`frontend-react/package.json` only has `typecheck` and `build`) or call backend microservices directly from the browser.
+- **Frontend Boundaries:** All UI work belongs in `frontend-react/`. Do not invent JS test scripts (`frontend-react/package.json` only has `typecheck` and `build`) or call backend microservices directly from the browser.
 - **Test & Service Isolation:** Set `ENABLE_AUTO_TRADE_SCHEDULER=false` when importing or starting `services/broker_service/main.py` in scripts/tests, never import `services/broker_service/kite_client.py` into other services (forces IPv4-only lookups process-wide), and isolate `tests/test_api_integration.py` when passing custom `DATABASE_URL` across DB tests (it resets schema on setup/teardown).

@@ -44,10 +44,10 @@ flowchart LR
 
 | Flow | Layer | Status | Core Components |
 | :--- | :--- | :--- | :--- |
-| **1. Application & Data Architecture** | Application & Microservices | **Live** | Streamlit Frontend (`:8501`), FastAPI Gateway (`:8000`) + 6 Backend Services, Redis, SQLite / PostgreSQL / MS SQL Server, `jugaad_data`, `yfinance`, Zerodha Kite, Gemini |
+| **1. Application & Data Architecture** | Application & Microservices | **Live** | React Frontend (`frontend-react/` via Caddy `:80`), FastAPI Gateway (`:8000`) + 6 Backend Services, Redis, SQLite / PostgreSQL / MS SQL Server, `jugaad_data`, `yfinance`, Zerodha Kite, Gemini |
 | **2. Database, Migrations & Normalization** | Persistence, Schema & Caching | **Live** | SQLAlchemy ORM, Alembic Migrations (`0001_initial` → `0002_strategy_rules`), Normalized 3NF Schema (`Users`, `UserStrategies`, `TradeLogs`), Redis/CSV Market Cache & 24h SQLite AI Cache |
 | **3. Docker, Local Observability & ECR Flow** | Container Packaging & Metrics | **Live** | 8 Dockerfiles, `docker-compose.yml` (`tradeone-net`, PostgreSQL, Redis, Prometheus, Grafana), Trivy (`v0.35.0`), 8 Private Amazon ECR Repos |
-| **4. GitHub Actions CI/CD & Terraform** | Automation & IaC | **Live** | `ci.yml`, `tf-plan.yml`, `terraform.yml`, `pytest`, Trivy FS/IaC Scan, `aws-ephemeral` Environment |
+| **4. GitHub Actions CI/CD & Lightsail SSM** | Automation & IaC | **Live** | `ci.yml` (`validate`, `frontend-build`, `trivy-fs`, `ecr-push`, `deploy-lightsail`), Keyless OIDC -> AWS SSM |
 | **5. AWS Keyless OIDC Flow** | Cloud Identity & Security | **Live** | GitHub OIDC Provider, Immutable Repo Subject Claim, AWS STS, 3 Least-Privilege IAM Roles, S3 Remote State, CloudTrail |
 | **6. Cloud Runtime & Observability** | AWS Networking, EKS & Monitoring | **Target (Next Phase)** | AWS VPC (`us-east-2`), ALB (L7), NAT Gateway (IPv4 Egress), Amazon EKS Worker Nodes, Managed RDS, Prometheus, Grafana |
 
@@ -55,11 +55,11 @@ flowchart LR
 
 ## 1. System Architecture — Application & Data Network Flow (Live)
 
-The browser communicates only with the Streamlit `frontend`, which contains zero quantitative math or database code. All API calls travel over HTTP/JSON with Bearer JWTs through the FastAPI `gateway` (handling JWT validation, sliding-window auth rate limiting, safe scan-and-execute orchestration, and reverse-proxying) before reaching the six internal microservices.
+The browser communicates only with the React SPA (`frontend-react/` served by Caddy), which contains zero quantitative math or database code. All API calls travel over HTTP/JSON with Bearer JWTs through the FastAPI `gateway` (handling JWT validation, sliding-window auth rate limiting, safe scan-and-execute orchestration, and reverse-proxying) before reaching the six internal microservices.
 
 ```mermaid
 flowchart LR
-    User["Trader / Browser"] -->|"HTTP / HTTPS"| UI["Streamlit Thin Client (:8501)<br/>Dashboard + @st.fragment AI Dock"]
+    User["Trader / Browser"] -->|"HTTP / HTTPS"| UI["React SPA + Caddy (:80)<br/>Dashboard + AI Analyst Dock"]
     UI -->|"HTTP / JSON + Bearer JWT"| GW["FastAPI API Gateway (:8000)<br/>JWT Auth • Rate Limit • Orchestrator • /metrics"]
 
     subgraph Services["Internal Microservices (FastAPI)"]
@@ -108,7 +108,7 @@ flowchart LR
 
 | Service | Port | Module | Responsibility | Observability |
 | :--- | :---: | :--- | :--- | :--- |
-| **Streamlit UI** | `8501` | `frontend/` | Thin client (Auth, Admin, Charts, Scanner) + isolated `@st.fragment` resizable AI Analyst dock. Zero quant math or DB code. | Calls Gateway `:8000` only |
+| **React UI (Caddy)** | `80` | `frontend-react/` | React + TypeScript + Vite SPA (Auth, Admin, Charts, Scanner, AI Analyst). Zero quant math or DB code. | Proxies `/api/*` & `/kite/callback*` to Gateway `:8000` |
 | **API Gateway** | `8000` | `gateway/` | Central async reverse proxy (`httpx`), JWT enforcement, per-IP auth rate limiting, safe scan-and-execute orchestration | `/health`, `/ready`, `/metrics` |
 | **Auth & User Service** | `8001` | `services/auth_service/` | Registration, `bcrypt` login, `PyJWT` (`HS256`) tokens, RBAC admin console, guarded `/internal/seed` | `/health`, `/ready`, `/metrics` |
 | **Market Data Service** | `8002` | `services/market_data_service/` | NSE `jugaad_data` + `yfinance` fallback for US/NSE equities, Redis + disk caching | `/health`, `/ready`, `/metrics` |
@@ -121,7 +121,7 @@ flowchart LR
 
 | Source | Destination | Purpose |
 | :--- | :--- | :--- |
-| **Trader / Browser** | `frontend` (`:8501`) | Renders interactive strategy builder, ticker inputs, backtest charts, and the AI Analyst dock |
+| **Trader / Browser** | `frontend` (`:80`) | Renders interactive strategy builder, ticker inputs, backtest charts, and the AI Analyst dock |
 | `frontend` | `gateway` (`:8000`) | Single entry point for all backend API calls; isolates the UI from internal services and databases |
 | `gateway` | `auth`, `market-data`, `engine`, `broker`, `ledger`, `ai-assistant` | Enforces JWT auth, rate-limits auth routes, orchestrates scan-and-execute flows, and proxies requests |
 | `engine` | `market-data` (`:8002`) | Fetches OHLCV price history for backtesting and stock scanning |
@@ -134,7 +134,7 @@ flowchart LR
 
 * **Safe Order Orchestration ("Ghost-Trade" Prevention):** `/api/orchestrator/scan-and-execute` scans via Engine (`:8003`), verifies an active broker session (`:8004`), places the order (`:8004`), and writes to the Trade Ledger (`:8005`) **only** after receiving a confirmed `broker_order_id`.
 * **Defensive AI Data Pipeline:** Resolves missing Yahoo Finance market caps via a 6-tier fallback (`info` → `fast_info` → `sharesOutstanding × price` → balance sheet shares → income statement shares → `P/E × PAT`), caches payloads for 24 hours with automatic `CACHE_SCHEMA_VERSION` invalidation, and grounds Gemini summaries strictly on fetched data + web snippets.
-* **Non-Blocking UI Architecture (`@st.fragment`):** Isolates the bottom-right AI Analyst drawer using `st.rerun(scope="fragment")` so opening, resizing, or chatting in the drawer never interrupts or wipes active dashboard backtests.
+* **Non-Blocking UI Architecture (`frontend-react/`):** Isolates the AI Analyst drawer state in React so opening, resizing, or chatting in the drawer never interrupts or wipes active dashboard backtests.
 * **Security by Default:** Centralized Gateway JWT verification, sliding-window auth rate limiting (`429`), Fernet symmetric encryption for broker tokens at rest, and `ALLOW_SEED=false` + `X-Seed-Secret` protection on seed endpoints.
 
 ---
@@ -281,9 +281,9 @@ flowchart LR
 
 ---
 
-## 4. GitHub Actions CI/CD & Terraform Workflow (Live)
+## 4. GitHub Actions CI/CD & Lightsail SSM Workflow (Live)
 
-All automation lives under `.github/workflows/` and runs with **zero static AWS keys**. Pull requests validate Python syntax, `pytest` suites, Trivy filesystem/IaC scans, and Terraform plans before merging into `main`; destructive Terraform actions (`apply`/`destroy`) are gated manually inside the `aws-ephemeral` GitHub environment.
+All automation lives under `.github/workflows/ci.yml` and runs with **zero static AWS keys**. Pull requests and pushes to `main` validate Python syntax, `pytest` suites, React TypeScript/Vite builds, and Trivy filesystem scans; pushes to `main` trigger keyless OIDC AWS SSM deployments to Lightsail (`deploy-lightsail`).
 
 ```mermaid
 flowchart TD
@@ -291,33 +291,24 @@ flowchart TD
 
     subgraph CI[".github/workflows/ci.yml"]
         Test["Validate & Test<br/>(compileall + pytest across services)"]
+        FE["Frontend Typecheck & Build<br/>(frontend-react: tsc + vite build)"]
         TrivyFS["Trivy Filesystem & IaC Scan<br/>(Requirements + infra/)"]
-        Matrix["Matrix Build, Scan & Push (main only)<br/>All 8 Microservices -> Amazon ECR"]
+        Matrix["Manual Dispatch: Matrix Build & Push (main)<br/>All 8 Microservices -> Amazon ECR"]
+        SSM["Push to main: Deploy to Lightsail<br/>AWS SSM (scripts/ssm-deploy.sh)"]
+        Test --> SSM
+        FE --> SSM
+        TrivyFS --> SSM
         Test --> Matrix
+        FE --> Matrix
         TrivyFS --> Matrix
     end
 
-    subgraph TFPlan[".github/workflows/tf-plan.yml (infra/** changes)"]
-        Fmt["terraform fmt -check & validate"]
-        PlanAuto["terraform init & plan<br/>Working Dir: infra/bootstrap"]
-        Fmt --> PlanAuto
-    end
-
-    subgraph TFApply[".github/workflows/terraform.yml (workflow_dispatch)"]
-        ManualPlan["Action: plan<br/>Read-only dry run"]
-        EnvGate["Environment: aws-ephemeral<br/>Action: apply or destroy"]
-    end
-
     Trigger -->|"PR or Push to main"| Test
+    Trigger -->|"PR or Push to main"| FE
     Trigger -->|"PR or Push to main"| TrivyFS
-    Trigger -->|"PR or Push touching infra/**"| Fmt
-    Trigger -->|"Manual Run"| ManualPlan
-    Trigger -->|"Manual Run"| EnvGate
 
     Matrix -->|"AssumeRoleWithWebIdentity"| RoleECR["IAM: github-tradeone-ecr-push"]
-    PlanAuto -->|"AssumeRoleWithWebIdentity"| RolePlan["IAM: github-tradeone-tf-plan"]
-    ManualPlan -->|"AssumeRoleWithWebIdentity"| RolePlan
-    EnvGate -->|"AssumeRoleWithWebIdentity"| RoleApply["IAM: github-tradeone-tf-apply"]
+    SSM -->|"AssumeRoleWithWebIdentity"| RoleSSM["IAM: github-tradeone-ssm-deploy"]
 ```
 
 ---
@@ -359,7 +350,7 @@ sequenceDiagram
 
 ## 6. Target Cloud Runtime — AWS VPC, EKS & Observability (Target — Next Phase)
 
-This is the target production cloud runtime architecture to be provisioned via Terraform (`infra/live`). All application workloads and databases run in **Private Subnets** with no public IPs; only the Application Load Balancer (Layer 7 ingress) and NAT Gateway (IPv4 egress) live in **Public Subnets**.
+This describes a planned multi-subnet VPC/EKS cloud runtime architecture. All application workloads and databases run in **Private Subnets** with no public IPs; only the Application Load Balancer (Layer 7 ingress) and NAT Gateway (IPv4 egress) live in **Public Subnets**.
 
 ```mermaid
 flowchart LR
@@ -446,14 +437,16 @@ Edit `.env` to set `JWT_SECRET_KEY`, `TOKEN_ENCRYPTION_KEY`, `GEMINI_API_KEY`, a
 alembic upgrade head
 ```
 
-#### 4. Start all 8 services in one command
+#### 4. Start the React dev UI (`frontend-react/`) alongside backend services
 ```bash
-python scripts/run_local.py
+cd frontend-react
+npm ci
+npm run dev
 ```
 
 | Interface | URL |
 | :--- | :--- |
-| **Streamlit Dashboard** | `http://127.0.0.1:8501` |
+| **React Dev UI (`frontend-react/`)** | `http://127.0.0.1:5173` |
 | **API Gateway Swagger Docs** | `http://127.0.0.1:8000/docs` |
 | **Gateway Health / Ready** | `http://127.0.0.1:8000/health` |
 | **Prometheus Metrics** | `http://127.0.0.1:8000/metrics` |
@@ -480,7 +473,7 @@ docker compose up --build
 
 | Container Interface | URL |
 | :--- | :--- |
-| **Streamlit Dashboard** | `http://127.0.0.1:8501` |
+| **React Frontend (Caddy)** | `http://127.0.0.1:80` |
 | **API Gateway Swagger Docs** | `http://127.0.0.1:8000/docs` |
 | **Prometheus** | `http://127.0.0.1:9090` |
 | **Grafana** | `http://127.0.0.1:3000` |
@@ -490,6 +483,5 @@ docker compose up --build
 ## Production Cloud & DevOps Roadmap
 
 - [x] **Containerization & Local Observability:** Per-service Dockerfiles (`python:3.13-slim`) + `docker-compose.yml` with PostgreSQL, Redis, Prometheus, and provisioned Grafana dashboards.
-- [x] **CI/CD & Keyless AWS OIDC Bootstrap:** GitHub Actions pipelines (`ci.yml`, `tf-plan.yml`, `terraform.yml`) with `pytest`, Trivy FS/image scanning, immutable ECR publishing, and Terraform OIDC/S3 state bootstrap (`infra/bootstrap/`).
-- [ ] **Infrastructure as Code (AWS Live Runtime):** Modular Terraform (`infra/live`) provisioning VPC (public/private subnets, NAT, ALB), Amazon EKS, managed RDS, and AWS Secrets Manager backed by remote S3 state.
-- [ ] **GitOps & Production Hardening:** Helm/Argo CD deployment to EKS, move Gateway auth rate limiting from in-memory to Redis, enforce Kubernetes `NetworkPolicies`, and add broker-to-ledger idempotency reconciliation.
+- [x] **CI/CD & Keyless AWS OIDC Bootstrap:** GitHub Actions pipeline (`ci.yml`) with `pytest`, React build checks, Trivy FS/image scanning, immutable ECR publishing, Lightsail SSM deployment, and Terraform OIDC/S3 state bootstrap (`infra/bootstrap/`).
+- [ ] **Production Hardening:** Move Gateway auth rate limiting from in-memory to Redis and add broker-to-ledger idempotency reconciliation.

@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { ApiError, UserProfile, api, setStoredToken } from "../api";
 import { ThemeToggle } from "../theme";
+import { AppFooter } from "./AppFooter";
 import {
   AlertCircleIcon,
   AlertTriangleIcon,
@@ -69,10 +70,11 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated, sessionNoti
   }
 
   return (
-    <div className="auth-shell">
-      <div className="auth-theme-corner">
-        <ThemeToggle />
-      </div>
+    <div className="auth-page-wrap">
+      <div className="auth-shell">
+        <div className="auth-theme-corner">
+          <ThemeToggle />
+        </div>
 
       <div className="auth-page">
         <div className="auth-brand-header">
@@ -235,6 +237,9 @@ export const AuthView: React.FC<AuthViewProps> = ({ onAuthenticated, sessionNoti
           <span>React SPA → API Gateway → Auth / Market / Engine / Broker / Ledger</span>
         </div>
       </div>
+      </div>
+
+      <AppFooter variant="auth" />
     </div>
   );
 };

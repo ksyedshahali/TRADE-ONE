@@ -17,6 +17,7 @@ import {
   api,
 } from "../api";
 import { getChartTheme, useTheme } from "../theme";
+import { downloadCsv } from "../utils/format";
 import {
   ActivityIcon,
   AlertCircleIcon,
@@ -25,6 +26,7 @@ import {
   ChartLineIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  DownloadIcon,
   ExternalLinkIcon,
   InfoIcon,
   SendIcon,
@@ -32,7 +34,8 @@ import {
   XIcon,
 } from "./Icons";
 
-const WIDTH_STORAGE_KEY = "trade_one_ai_dock_width_30pct";
+const WIDTH_STORAGE_KEY = "trade_one_ai_dock_width_v5";
+const HEIGHT_STORAGE_KEY = "trade_one_ai_dock_height_v2";
 
 interface ChatMessage {
   role: "user" | "assistant";
@@ -44,16 +47,34 @@ interface AiAnalystDockProps {
   onToggle: (open: boolean) => void;
 }
 
+function stripNseSuffix(sym: string): string {
+  const upper = sym.trim().toUpperCase();
+  return upper.endsWith(".NS") ? upper.slice(0, -3) : upper;
+}
+
 function clampDockWidth(w: number): number {
-  const maxW = Math.floor(window.innerWidth * 0.30);
-  const minW = Math.min(280, maxW);
+  const maxW = Math.min(640, Math.floor(window.innerWidth * 0.48));
+  const minW = Math.min(320, maxW);
   return Math.min(Math.max(Math.round(w), minW), maxW);
 }
 
 function getInitialWidth(): number {
   const saved = parseInt(window.localStorage.getItem(WIDTH_STORAGE_KEY) || "", 10);
-  const fallback = Math.floor(window.innerWidth * 0.28);
+  const fallback = Math.min(440, Math.floor(window.innerWidth * 0.34));
   return clampDockWidth(Number.isNaN(saved) ? fallback : saved);
+}
+
+function clampDockHeight(h: number): number {
+  // Max height stops cleanly below topbar / Save Strategy button level
+  const maxH = Math.max(300, window.innerHeight - 145);
+  const minH = Math.min(280, maxH);
+  return Math.min(Math.max(Math.round(h), minH), maxH);
+}
+
+function getInitialHeight(): number {
+  const saved = parseInt(window.localStorage.getItem(HEIGHT_STORAGE_KEY) || "", 10);
+  const fallback = Math.min(500, Math.floor(window.innerHeight * 0.65));
+  return clampDockHeight(Number.isNaN(saved) ? fallback : saved);
 }
 
 function fmtMoney(val: unknown, currency: string): string {
@@ -173,6 +194,9 @@ const BriefMarkdown: React.FC<{ markdown: string }> = ({ markdown }) => {
 export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }) => {
   const [dockWidth, setDockWidth] = useState<number>(getInitialWidth);
   const [dragging, setDragging] = useState(false);
+  const [dockHeight, setDockHeight] = useState<number>(getInitialHeight);
+  const [draggingHeight, setDraggingHeight] = useState(false);
+  const heightDragStartRef = React.useRef<{ y: number; height: number } | null>(null);
 
   const [tickerInput, setTickerInput] = useState("");
   const [forceRefresh, setForceRefresh] = useState(false);
@@ -191,15 +215,43 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
   useEffect(() => {
     function handleResize() {
       setDockWidth(getInitialWidth());
+      setDockHeight((prev) => clampDockHeight(prev));
     }
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
   }, []);
 
   useEffect(() => {
+    if (!draggingHeight) return;
+    function onMouseMove(e: MouseEvent) {
+      const start = heightDragStartRef.current;
+      if (!start) return;
+      const next = clampDockHeight(start.height + (start.y - e.clientY));
+      setDockHeight(next);
+      window.localStorage.setItem(HEIGHT_STORAGE_KEY, String(next));
+    }
+    function onMouseUp() {
+      setDraggingHeight(false);
+      heightDragStartRef.current = null;
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    }
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "ns-resize";
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [draggingHeight]);
+
+  useEffect(() => {
     if (!dragging) return;
     function onMouseMove(e: MouseEvent) {
-      const next = clampDockWidth(window.innerWidth - e.clientX);
+      const next = clampDockWidth(window.innerWidth - 20 - e.clientX);
       setDockWidth(next);
       window.localStorage.setItem(WIDTH_STORAGE_KEY, String(next));
     }
@@ -221,14 +273,14 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
   }, [dragging]);
 
   async function runAnalyze(rawTicker: string, bypassCache: boolean) {
-    const clean = rawTicker.trim().toUpperCase();
+    const clean = stripNseSuffix(rawTicker);
     if (!clean) return;
     setAnalyzing(true);
     setError(null);
     try {
       const res = await api.analyzeStock(clean, bypassCache);
       setAnalysis(res);
-      setTickerInput(res.symbol);
+      setTickerInput(stripNseSuffix(res.symbol));
       setChatHistory([]);
       setSourcesOpen(false);
     } catch (err) {
@@ -238,10 +290,9 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
     }
   }
 
-  async function handleChatSubmit(e: React.FormEvent) {
-    e.preventDefault();
+  async function submitChatMessage() {
     const q = chatInput.trim();
-    if (!q || !analysis) return;
+    if (!q || !analysis || chatting) return;
     const prior = chatHistory.map((m) => ({ role: m.role, content: m.content }));
     setChatHistory((prev) => [...prev, { role: "user", content: q }]);
     setChatInput("");
@@ -256,6 +307,11 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
     } finally {
       setChatting(false);
     }
+  }
+
+  function handleChatSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    void submitChatMessage();
   }
 
   if (!isOpen) {
@@ -294,9 +350,9 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
       value:
         metrics.current_price !== null && metrics.current_price !== undefined
           ? `${prefix}${metrics.current_price.toLocaleString("en-US", {
-              minimumFractionDigits: 2,
-              maximumFractionDigits: 2,
-            })}`
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          })}`
           : "—",
     },
     {
@@ -324,12 +380,12 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
       stat: "52W Range",
       value:
         metrics.week_52_low !== null &&
-        metrics.week_52_low !== undefined &&
-        metrics.week_52_high !== null &&
-        metrics.week_52_high !== undefined
+          metrics.week_52_low !== undefined &&
+          metrics.week_52_high !== null &&
+          metrics.week_52_high !== undefined
           ? `${prefix}${Math.round(metrics.week_52_low).toLocaleString("en-US")} – ${prefix}${Math.round(
-              metrics.week_52_high
-            ).toLocaleString("en-US")}`
+            metrics.week_52_high
+          ).toLocaleString("en-US")}`
           : "—",
     },
   ];
@@ -355,10 +411,26 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
   }));
 
   return (
-    <aside className="ai-dock-panel" style={{ width: dockWidth }} aria-label="AI Financial Analyst">
+    <aside
+      className="ai-dock-panel"
+      style={{ width: dockWidth, height: dockHeight }}
+      aria-label="AI Financial Analyst"
+    >
+      <div
+        className={`ai-dock-top-resize-handle ${draggingHeight ? "dragging" : ""}`}
+        title="Drag up or down to resize height"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          heightDragStartRef.current = { y: e.clientY, height: dockHeight };
+          setDraggingHeight(true);
+        }}
+      >
+        <div className="ai-dock-top-resize-grip" />
+      </div>
+
       <div
         className={`ai-dock-resize-handle ${dragging ? "dragging" : ""}`}
-        title="Drag left or right to resize (max 30% of page)"
+        title="Drag left or right to resize width"
         onMouseDown={(e) => {
           e.preventDefault();
           setDragging(true);
@@ -369,7 +441,7 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
 
       {/* 1. Fixed Top Header */}
       <div className="ai-dock-header">
-        <div className="row" style={{ justifyContent: "space-between", marginBottom: analysis ? 8 : 0 }}>
+        <div className="row" style={{ justifyContent: "space-between", marginBottom: 0 }}>
           <h4 className="row" style={{ margin: 0, fontSize: "0.98rem", gap: 7 }}>
             <BotIcon size={17} />
             <span>AI Analyst</span>
@@ -379,38 +451,6 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
             <XIcon size={14} />
           </button>
         </div>
-
-        {analysis && (
-          <>
-            <form
-              className="row"
-              style={{ gap: 6, flexWrap: "nowrap", marginBottom: 6 }}
-              onSubmit={(e) => {
-                e.preventDefault();
-                void runAnalyze(tickerInput, forceRefresh);
-              }}
-            >
-              <input
-                value={tickerInput}
-                onChange={(e) => setTickerInput(e.target.value)}
-                placeholder="TCS, RELIANCE, NVDA"
-                aria-label="Analyze ticker"
-                style={{ flex: 1 }}
-              />
-              <button type="submit" className="btn btn-primary btn-sm" disabled={analyzing}>
-                {analyzing ? "..." : "Analyze"}
-              </button>
-            </form>
-            <label className="st-checkbox-item" style={{ fontSize: "0.78rem" }}>
-              <input
-                type="checkbox"
-                checked={forceRefresh}
-                onChange={(e) => setForceRefresh(e.target.checked)}
-              />
-              Bypass 24h cache
-            </label>
-          </>
-        )}
       </div>
 
       {/* 2. Scrollable Middle Body */}
@@ -419,7 +459,7 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
           <div className="st-alert st-alert-info">
             <ActivityIcon className="st-alert-icon" />
             <div className="st-alert-content">
-              Analyzing <strong>{tickerInput.trim().toUpperCase()}</strong> — you can keep using the dashboard.
+              Analyzing <strong>{stripNseSuffix(tickerInput)}</strong> — you can keep using the dashboard.
             </div>
           </div>
         )}
@@ -451,7 +491,7 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
             <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>
               {analysis.company_name}{" "}
               <span className="badge mono" style={{ marginLeft: 4 }}>
-                {analysis.symbol}
+                {stripNseSuffix(analysis.symbol)}
               </span>
             </div>
             <div className="st-caption" style={{ marginBottom: 8 }}>
@@ -490,7 +530,45 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
 
             {activeTab === "tables" && (
               <div>
-                <div className="st-label">Key Stats</div>
+                <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                  <div className="st-label" style={{ marginBottom: 0 }}>Key Stats</div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      const sym = stripNseSuffix(analysis.symbol);
+                      const rows: Array<Array<string | number | null | undefined>> = [
+                        ...keyStats.map((r) => ["Key Stat", r.stat, r.value]),
+                      ];
+                      if (qFin.length > 0) {
+                        rows.push(["", "", ""]);
+                        rows.push(["Quarterly Financials", `Metric (${unit})`, ...qFin.map((q) => q.period)]);
+                        for (const fr of financialRows) {
+                          rows.push([
+                            "Quarterly",
+                            fr.label,
+                            ...qFin.map((rec) => fmtTableCell(rec[fr.key] as number | null, div)),
+                          ]);
+                        }
+                      }
+                      if (yFin.length > 0) {
+                        rows.push(["", "", ""]);
+                        rows.push(["YoY Annual Financials", `Metric (${unit})`, ...yFin.map((y) => y.period)]);
+                        for (const fr of financialRows) {
+                          rows.push([
+                            "Annual",
+                            fr.label,
+                            ...yFin.map((rec) => fmtTableCell(rec[fr.key] as number | null, div)),
+                          ]);
+                        }
+                      }
+                      downloadCsv(`${sym}_financials.csv`, ["Section", "Metric", "Value / Periods"], rows);
+                    }}
+                  >
+                    <DownloadIcon size={13} />
+                    <span>Download CSV</span>
+                  </button>
+                </div>
                 <div className="table-wrap" style={{ marginBottom: 12 }}>
                   <table>
                     <thead>
@@ -727,27 +805,39 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
 
       {/* 3. Bottom-Pinned Footer */}
       <div className="ai-dock-footer">
-        {!analysis ? (
-          <form
-            className="row"
-            style={{ gap: 6, flexWrap: "nowrap" }}
-            onSubmit={(e) => {
-              e.preventDefault();
-              void runAnalyze(tickerInput, false);
-            }}
-          >
-            <input
-              value={tickerInput}
-              onChange={(e) => setTickerInput(e.target.value)}
-              placeholder="Enter ticker (e.g., TCS, RELIANCE, NVDA)..."
-              aria-label="Initial ticker"
-              style={{ flex: 1 }}
-            />
-            <button type="submit" className="btn btn-primary btn-sm" disabled={analyzing}>
-              {analyzing ? "..." : "Analyze"}
-            </button>
-          </form>
-        ) : (
+        <form
+          className="row"
+          style={{ gap: 6, flexWrap: "nowrap", marginBottom: 5 }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            void runAnalyze(tickerInput, forceRefresh);
+          }}
+        >
+          <input
+            value={tickerInput}
+            onChange={(e) => setTickerInput(stripNseSuffix(e.target.value))}
+            placeholder="Indian or US ticker (e.g. TCS, RELIANCE, NVDA)..."
+            aria-label="Stock ticker to analyze"
+            style={{ flex: 1 }}
+          />
+          <button type="submit" className="btn btn-primary btn-sm" disabled={analyzing}>
+            {analyzing ? "..." : "Analyze"}
+          </button>
+        </form>
+
+        <label
+          className="st-checkbox-item"
+          style={{ fontSize: "0.76rem", marginBottom: analysis ? 6 : 0 }}
+        >
+          <input
+            type="checkbox"
+            checked={forceRefresh}
+            onChange={(e) => setForceRefresh(e.target.checked)}
+          />
+          Bypass 24h cache
+        </label>
+
+        {analysis && (
           <form
             className="row"
             style={{ gap: 6, flexWrap: "nowrap" }}
@@ -756,7 +846,7 @@ export const AiAnalystDock: React.FC<AiAnalystDockProps> = ({ isOpen, onToggle }
             <input
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder={`Ask about ${analysis.symbol} debt, cash flow, clients...`}
+              placeholder={`Ask about ${stripNseSuffix(analysis.symbol)} debt, cash flow, clients...`}
               aria-label="Ask follow-up"
               style={{ flex: 1 }}
             />

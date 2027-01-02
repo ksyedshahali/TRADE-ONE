@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import httpx
 import pytest
 from fastapi import HTTPException
@@ -149,60 +147,3 @@ def test_require_admin_case_insensitive_jwt_claim():
     with pytest.raises(HTTPException) as exc:
         require_admin(TokenUser(user_id=2, username="ssak47", role="user"))
     assert exc.value.status_code == 403
-
-
-def test_frontend_session_logout_and_role_isolation(monkeypatch):
-    frontend_dir = str(Path(__file__).resolve().parent.parent / "frontend")
-    monkeypatch.syspath_prepend(frontend_dir)
-
-    import session_cookie
-
-    class FakeState(dict):
-        def __getattr__(self, key):
-            try:
-                return self[key]
-            except KeyError as exc:
-                raise AttributeError(key) from exc
-
-        def __setattr__(self, key, value):
-            self[key] = value
-
-    state = FakeState(
-        token="admin-jwt",
-        role="admin",
-        username="admin",
-        first_name="System",
-        last_name="Admin",
-        email="admin@tradeone.local",
-        _profile_token="admin-jwt",
-        last_engine_payload={"items": [1]},
-    )
-    query_params = {"request_token": "stale"}
-
-    class RerunSignal(Exception):
-        pass
-
-    monkeypatch.setattr(session_cookie.st, "session_state", state)
-    monkeypatch.setattr(session_cookie.st, "query_params", query_params)
-    monkeypatch.setattr(session_cookie.st, "rerun", lambda: (_ for _ in ()).throw(RerunSignal()))
-
-    with pytest.raises(RerunSignal):
-        session_cookie.logout_user()
-
-    assert "token" not in state
-    assert "first_name" not in state
-    assert "last_engine_payload" not in state
-    assert query_params == {}
-    assert state["_cookie_checked"] is True
-    assert state["_pending_cookie_clear"] is True
-
-    # Switching to regular user wipes any leftover profile keys and sets normalized role
-    state["first_name"] = "System"
-    session_cookie.begin_authenticated_session("user-jwt", "ssak47", "USER")
-    assert state["token"] == "user-jwt"
-    assert state["username"] == "ssak47"
-    assert state["role"] == "user"
-    assert "first_name" not in state
-    assert state["_cookie_checked"] is True
-    assert session_cookie.is_admin_role(state["role"]) is False
-    assert session_cookie.is_admin_role("ADMIN") is True
