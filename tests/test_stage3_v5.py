@@ -314,9 +314,11 @@ def test_ci_workflow_points_frontend_to_react_and_ignores_infra():
     ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "paths-ignore:" in ci_text
     assert '"infra/**"' in ci_text
+    assert "working-directory: frontend-react" in ci_text
     assert "npx tsc --noEmit" in ci_text
     assert "npm run build" in ci_text
-    assert "dockerfile: frontend-react/Dockerfile" in ci_text
+    assert "frontend/Dockerfile" not in ci_text
+    assert "ecr-push" not in ci_text
 
 
 def test_admin_users_tab_restored_without_aiops():
